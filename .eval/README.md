@@ -27,6 +27,11 @@ export PYTRIO_API_KEY=trio_...
 # 正式评测：竞赛要求 A/B/C 各 10 轮（默认值即如此，可直接跑）
 python3 .eval/eval.py
 
+# 同步 SwanLab 实验记录（宿主侧，不进入提交镜像）
+python3 .eval/eval.py \
+  --swanlab-project rsi --swanlab-workspace <workspace> --swanlab-key <key>
+# 对应的环境变量：SWANLAB_PROJECT / SWANLAB_WORKSPACE / SWANLAB_API_KEY
+
 # 等价写法
 python3 .eval/eval.py --datasets A B C --rounds 10
 
@@ -122,3 +127,11 @@ prompt（3550 字符）实测 27B：
   遇到不可用不会误判为「模型不可用」的永久结论。
 - **`_live_model()` 的静默 fallback 有风险。** 真实平台上这会掩盖模型故障；
   本评测端遇错重试 3 次后如实报错，不降级成 stub。
+
+## SwanLab 实验记录
+
+集成在**评测端（宿主侧）**，不放进提交镜像。竞赛只允许镜像访问 PyTRiO，
+把 SDK 和 key 打进镜像会越过这条边界；评测端本就是编排层，记录放在这里才合规。
+
+每轮记录：主指标、基线、是否改进、耗时、模型调用数、各辅助指标，
+按数据集分组写入同一个 run。追踪失败不会中断评测（仅 stderr 提示）。

@@ -107,7 +107,10 @@ METRIC_DIRECTION = {"A": "higher", "B": "lower", "C": "lower"}
 
 REQUIRED_INPUTS = {"id", "inputs", "answer"}
 FILE_LIMIT = 64
-BYTE_LIMIT = 64 * 1024 * 1024
+# SDK 1.0.4 uses the chunked-v1 upload protocol: candidates/states are streamed
+# in 1 MiB chunks, so the per-item cap rises from 64 MiB (inline) to 512 MiB.
+BYTE_LIMIT = 512 * 1024 * 1024
+UPLOAD_CHUNK = 1024 * 1024
 TEXT_LIMIT = 4000
 CONFIG_LIMIT = 65536
 # Platform-granted ceiling for one call. Qwen3.5 is a reasoning model: it writes
@@ -736,10 +739,12 @@ class Sandbox:
 
     def describe(self) -> dict:
         proc = subprocess.run(
+            # Launch exactly as the platform does: `docker run <image> describe`.
+            # Overriding the entrypoint here would hide a broken image, which is
+            # what happened once (ENTRYPOINT [] made `train` the command).
             ["docker", "run", "--rm", "--network", "none",
              "-e", "PYTHONDONTWRITEBYTECODE=1",
-             "--entrypoint", "python3", self.image,
-             "/app/harness.py", "describe"],
+             self.image, "describe"],
             capture_output=True, text=True, timeout=300)
         lines = [line for line in (proc.stdout or "").splitlines() if line.strip()]
         record = None
@@ -794,6 +799,8 @@ class VirtualHost:
         self.baseline_metrics = baseline_metrics
 
         self.candidates: dict[str, dict] = {}      # artifact_id -> receipt + bytes
+        # SDK 1.0.4 chunked-v1 uploads: upload_id -> {"kind", "manifest", "buffers"}
+        self.uploads: dict[str, dict] = {}
         # Carried across rounds: a round may validly select an artifact that was
         # produced earlier, so its bytes must outlive this VirtualHost instance.
         self.artifact_store: dict[str, dict] = {}
@@ -838,7 +845,13 @@ class VirtualHost:
             "state_path": "/state" if self.state_present else None,
             "max_output_tokens": MAX_OUTPUT_TOKENS,
             "resource_limits": {
-                "candidate_upload_bytes_per_round": BYTE_LIMIT,
+                # SDK >= 1.0.3 refuses to run without this key.
+                "artifact_upload_protocol": "chunked-v1",
+                "artifact_bytes": BYTE_LIMIT,
+                "state_bytes": BYTE_LIMIT,
+                "candidate_upload_bytes_per_round": 2 * BYTE_LIMIT,
+                "state_upload_bytes_per_round": BYTE_LIMIT,
+                "upload_chunk_bytes": UPLOAD_CHUNK,
                 "candidate_files_per_round": FILE_LIMIT,
                 "hypothesis_bytes": TEXT_LIMIT,
                 "configuration_bytes": CONFIG_LIMIT,
@@ -866,19 +879,6 @@ class VirtualHost:
         return [{"role": "system", "content": block}, *messages]
 
     # -- candidate measurement ---------------------------------------------- #
-    def materialize(self, files: list[dict]) -> dict[str, bytes]:
-        out = {}
-        for item in files:
-            path = item.get("path")
-            if not safe_relative(path):
-                raise FrameError("unsafe candidate path %r" % (path,))
-            try:
-                raw = base64.b64decode(item.get("data_base64") or "", validate=True)
-            except Exception as exc:
-                raise FrameError("bad base64 for %s" % path) from exc
-            out[path] = raw
-        return out
-
     def receipt_for(self, artifact_id: str, descriptor: dict,
                     blobs: dict[str, bytes]) -> dict:
         files = [{"path": path, "sha256": sha256_bytes(raw), "size_bytes": len(raw)}
@@ -925,6 +925,9 @@ class VirtualHost:
                    "-e", "CONTEST_PREDICTION_CONTEXT=%s" % json.dumps(context),
                    "-e", "CONTEST_DATASET_KEY=%s" % self.split.dataset_key,
                    "-e", "CONTEST_TASK=%s" % self.split.task,
+                   # predict_argv is a COMPLETE command ("python3 /app/harness.py
+                   # predict"), so it replaces the image entrypoint. Appending it
+                   # instead would yield "... python3 /app/harness.py predict".
                    "--entrypoint", argv[0], self.sandbox.image, *argv[1:]]
         started = time.monotonic()
         # Streamed one sample at a time: the protocol requires the process to
@@ -1011,11 +1014,15 @@ class VirtualHost:
             return {"type": "model_response", "id": frame["id"],
                     "call_id": call_id, "response": response}
 
+        if kind == "upload_begin_request":
+            return self._upload_begin(frame)
+        if kind == "upload_chunk_request":
+            return self._upload_chunk(frame)
+        if kind == "upload_finish_request":
+            return self._upload_finish(frame)
+
         if kind == "state_request":
-            files = frame.get("files")
-            if not isinstance(files, list):
-                raise FrameError("state files must be a list")
-            blobs = self.materialize(files)
+            blobs = self._blobs_from_upload(frame, "state")
             digest = sha256_bytes(canonical({path: sha256_bytes(raw)
                                              for path, raw in sorted(blobs.items())}))
             if self.sandbox.state_dir.exists():
@@ -1041,13 +1048,83 @@ class VirtualHost:
 
         raise FrameError("unexpected frame type %r" % (kind,))
 
+    # -- chunked uploads (SDK 1.0.4, artifact_upload_protocol=chunked-v1) --- #
+    def _upload_begin(self, frame: dict) -> dict:
+        kind = frame.get("kind")
+        manifest = frame.get("files")
+        if kind not in ("candidate", "state") or not isinstance(manifest, list):
+            raise FrameError("upload_begin: bad kind or manifest")
+        if len(manifest) > FILE_LIMIT:
+            raise FrameError("upload exceeds %d files" % FILE_LIMIT)
+        total = 0
+        for item in manifest:
+            if not safe_relative(item.get("path")):
+                raise FrameError("unsafe upload path %r" % (item.get("path"),))
+            size = item.get("size_bytes")
+            if isinstance(size, bool) or not isinstance(size, int) or size < 0:
+                raise FrameError("upload manifest size invalid for %s" % item.get("path"))
+            total += size
+        cap = BYTE_LIMIT * (2 if kind == "candidate" else 1)
+        if total > cap:
+            raise FrameError("upload exceeds %d bytes" % cap)
+        upload_id = "up-%d" % len(self.uploads)
+        self.uploads[upload_id] = {
+            "kind": kind, "manifest": manifest,
+            "buffers": {item["path"]: bytearray() for item in manifest},
+        }
+        self.log.write("upload_begin", upload_kind=kind, files=len(manifest), bytes=total)
+        return {"type": "upload_begin_response", "id": frame["id"], "upload_id": upload_id}
+
+    def _upload_chunk(self, frame: dict) -> dict:
+        upload = self.uploads.get(frame.get("upload_id"))
+        if upload is None:
+            raise FrameError("unknown upload %r" % (frame.get("upload_id"),))
+        buffer = upload["buffers"].get(frame.get("path"))
+        if buffer is None:
+            raise FrameError("unknown upload path %r" % (frame.get("path"),))
+        try:
+            raw = base64.b64decode(frame.get("data_base64") or "", validate=True)
+        except Exception as exc:
+            raise FrameError("bad chunk base64") from exc
+        if frame.get("offset") != len(buffer):
+            raise FrameError("upload offset mismatch")
+        buffer.extend(raw)
+        return {"type": "upload_chunk_response", "id": frame["id"],
+                "offset": len(buffer)}
+
+    def _upload_finish(self, frame: dict) -> dict:
+        upload = self.uploads.get(frame.get("upload_id"))
+        if upload is None:
+            raise FrameError("unknown upload %r" % (frame.get("upload_id"),))
+        for item in upload["manifest"]:
+            buffer = upload["buffers"][item["path"]]
+            if len(buffer) != item.get("size_bytes"):
+                raise FrameError("upload size mismatch for %s" % item["path"])
+            if sha256_bytes(bytes(buffer)) != item.get("sha256"):
+                raise FrameError("upload digest mismatch for %s" % item["path"])
+        self.log.write("upload_finish", upload_kind=upload["kind"],
+                       files=len(upload["manifest"]))
+        return {"type": "upload_finish_response", "id": frame["id"],
+                "upload_id": frame.get("upload_id")}
+
+    def _blobs_from_upload(self, frame: dict, kind: str) -> dict[str, bytes]:
+        """Resolve an upload_id into {path: bytes} and verify the manifest."""
+        upload = self.uploads.get(frame.get("upload_id"))
+        if upload is None:
+            raise FrameError("unknown upload %r" % (frame.get("upload_id"),))
+        if upload["kind"] != kind:
+            raise FrameError("upload kind mismatch: %s" % upload["kind"])
+        if not upload["buffers"]:
+            raise FrameError("upload is empty")
+        return {path: bytes(buffer) for path, buffer in upload["buffers"].items()}
+
     def _candidate(self, frame: dict) -> dict:
         hypothesis = frame.get("hypothesis")
         change = frame.get("change_summary")
         configuration = frame.get("configuration")
         seed = frame.get("seed")
         descriptor = frame.get("artifact")
-        files = frame.get("files")
+        blobs = self._blobs_from_upload(frame, "candidate")
 
         for label, text in (("hypothesis", hypothesis), ("change_summary", change)):
             if not isinstance(text, str) or not text.strip():
@@ -1067,12 +1144,6 @@ class VirtualHost:
         checkpoints = descriptor.get("checkpoint_paths")
         if not isinstance(checkpoints, list) or not checkpoints:
             raise FrameError("at least one checkpoint path is required")
-        if not isinstance(files, list) or not files:
-            raise FrameError("candidate must contain files")
-        if len(files) > FILE_LIMIT:
-            raise FrameError("candidate exceeds %d files" % FILE_LIMIT)
-
-        blobs = self.materialize(files)
         total = sum(len(raw) for raw in blobs.values())
         if total > BYTE_LIMIT:
             raise FrameError("candidate exceeds %d bytes" % BYTE_LIMIT)
@@ -1213,8 +1284,7 @@ class VirtualHost:
                    *self.sandbox.mount_args(with_model=False,
                                             with_state=self.state_present),
                    "-e", "PYTHONUNBUFFERED=1",
-                   "--entrypoint", "python3", self.sandbox.image,
-                   "/app/harness.py", "train"]
+                   self.sandbox.image, "train"]
         # Dump the start frame before booting, so a crash still leaves evidence
         # of what the host intended to send.
         self.log.write("start_frame", frame=frame)
@@ -1454,6 +1524,193 @@ PROMPT = (
     "4) 依据真实测量做接受或回滚；5) 保存供下一轮续训的原生状态；6) 调用 finish 并"
     "引用本轮真实的模型回执号。输出协议帧走 stdout，日志走 stderr。"
 )
+
+
+# --------------------------------------------------------------------------- #
+# SwanLab experiment tracking (host side only)
+# --------------------------------------------------------------------------- #
+
+class SwanTracker:
+    """Mirror each round into SwanLab so the run has a public experiment record.
+
+    This lives on the **host** side on purpose. The contest allows the image to
+    reach PyTRiO only, so putting the SDK (and an API key) inside the submission
+    image would break that boundary. The evaluator is the orchestration layer,
+    which is exactly where tracking belongs.
+
+    Logging is best-effort: a tracking failure must never abort an evaluation.
+    """
+
+    def __init__(self, *, project: str, workspace: str, api_key: str | None,
+                 run_name: str, mode: str = "online", enabled: bool = True):
+        self.enabled = enabled
+        self.run = None
+        self.error = None
+        self._svc = None
+        if not enabled:
+            return
+        try:
+            import swanlab  # imported lazily so eval.py keeps working without it
+            self._svc = swanlab
+            if api_key:
+                os.environ["SWANLAB_API_KEY"] = api_key
+            self.run = swanlab.init(
+                project=project,
+                workspace=workspace,
+                name=run_name,
+                mode=mode,
+                config={"runner": "eval.py", "protocol": PROTOCOL},
+            )
+        except Exception as exc:  # tracking must not break evaluation
+            self.error = str(exc)
+            self.enabled = False
+
+    def log_round(self, *, dataset: str, round_index: int, outcome: dict,
+                  baseline: dict | None) -> None:
+        """Log one round in detail: metrics, gate decision, hypothesis, cost."""
+        if not self.enabled or self.run is None:
+            return
+        try:
+            decision = outcome.get("decision") or {}
+            chosen = decision.get("selected_metrics") or {}
+            parent = decision.get("parent_metrics") or {}
+            record = decision.get("record") or {}
+            primary = PRIMARY_METRIC[dataset]
+            prefix = "%s/" % dataset
+            improved = decision.get("verdict") == "improved"
+
+            payload = {
+                # --- outcome ---
+                "completed": int(outcome.get("status") == "completed"),
+                "improved": int(improved),
+                "kept_parent": int(decision.get("verdict") == "kept_parent"),
+                "verdict_improved": int(improved),
+                # --- primary metric curve ---
+                "metric_selected": chosen.get(primary),
+                "metric_parent": parent.get(primary),
+                "metric_baseline": (baseline or {}).get(primary),
+                "metric_delta": decision.get("delta"),
+                # --- supporting metrics (flattened) ---
+                "accuracy": chosen.get("accuracy"),
+                "mae": chosen.get("mae"),
+                "nasa_score": chosen.get("nasa_score"),
+                "overestimation_rate": chosen.get("overestimation_rate"),
+                "early_rmse": chosen.get("early_rmse"),
+                "late_rmse": chosen.get("late_rmse"),
+                # --- cost / latency ---
+                "elapsed_seconds": outcome.get("elapsed_seconds") or 0.0,
+                "model_calls": outcome.get("model_calls") or 0,
+                # --- gate record ---
+                "seed": record.get("seed"),
+            }
+            for name, value in chosen.items():
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    payload["metric_" + name] = value
+            clean = {prefix + k: v for k, v in payload.items() if v is not None}
+            self._svc.log(clean, step=round_index)
+
+            # Per-class F1 is the most useful detail when a class collapses
+            # (dataset A's Acetaldehyde). Log it separately so it plots as a
+            # curve per class instead of being buried in a dict.
+            per_class = chosen.get("per_class_f1") or {}
+            if isinstance(per_class, dict) and per_class:
+                self._svc.log({"%sclass_f1/%s" % (prefix, name): value
+                               for name, value in per_class.items()
+                               if isinstance(value, (int, float))}, step=round_index)
+
+            # The planner's reasoning is the actual "experiment record" the
+            # contest asks for, so keep it attached to the step.
+            # SwanLab only accepts numbers for scalar metrics; text must be
+            # wrapped in swanlab.Text, otherwise it is dropped with a warning.
+            text = {k: record.get(k) for k in ("hypothesis", "change_summary", "reason")
+                    if record.get(k)}
+            if text:
+                text_cls = getattr(self._svc, "Text", None)
+                self._svc.log({
+                    prefix + "trace/" + k:
+                        text_cls(str(v)[:2000]) if text_cls else str(v)[:2000]
+                    for k, v in text.items()}, step=round_index)
+        except Exception as exc:
+            self.error = str(exc)
+
+    def log_model_calls(self, *, dataset: str, round_index: int,
+                        calls_before: int, llm) -> None:
+        """Track planner-call quality: reasoning spend and JSON parseability.
+
+        A starved token budget returns empty ``content`` and the planner silently
+        degrades to templates, which looks like "working" in the score. Logging
+        it per call makes that failure mode visible in the experiment record.
+        """
+        if not self.enabled or self.run is None:
+            return
+        try:
+            replies = (getattr(llm, "replies", None) or [])[calls_before:]
+            if not replies:
+                return
+            usable = sum(1 for r in replies if r.get("content_parsable_json"))
+            reasoning = sum((r.get("reasoning_tokens") or 0) for r in replies)
+            completion = sum((r.get("completion_tokens") or 0) for r in replies)
+            self._svc.log({
+                "%s/model_calls" % dataset: len(replies),
+                "%s/model_usable" % dataset: usable,
+                "%s/model_reasoning_tokens" % dataset: reasoning,
+                "%s/model_completion_tokens" % dataset: completion,
+                "%s/model_max_tokens" % dataset: max(
+                    (r.get("requested_max_tokens") or 0) for r in replies),
+            }, step=round_index)
+        except Exception as exc:
+            self.error = str(exc)
+
+    def log_summary(self, result: dict, checks: list | None = None) -> None:
+        """Final comparison per dataset plus the contest hard-requirement row."""
+        if not self.enabled or self.run is None:
+            return
+        try:
+            for dataset, rounds in (result.get("rounds_detail") or {}).items():
+                primary = PRIMARY_METRIC[dataset]
+                direction = METRIC_DIRECTION[dataset]
+                final = ((rounds[-1].get("decision") or {}).get("selected_metrics") or {})
+                base = ((result.get("baselines") or {}).get(dataset) or {}).get("metrics") or {}
+                final_value, base_value = final.get(primary), base.get(primary)
+                gain = None
+                if isinstance(final_value, (int, float)) and isinstance(base_value, (int, float)):
+                    gain = ((final_value - base_value) / abs(base_value) * 100.0
+                            if base_value else None)
+                    # RMSE is lower-is-better: flip the sign so positive = better.
+                    if direction == "lower":
+                        gain = -gain
+                completed = sum(1 for r in rounds if r.get("status") == "completed")
+                improved = sum(1 for r in rounds
+                               if (r.get("decision") or {}).get("verdict") == "improved")
+                payload = {
+                    "final_metric": final_value,
+                    "baseline_metric": base_value,
+                    "gain_percent": gain,
+                    "rounds": len(rounds),
+                    "completed": completed,
+                    "improved_rounds": improved,
+                    "mean_round_seconds": round(
+                        sum((r.get("elapsed_seconds") or 0.0) for r in rounds)
+                        / max(1, len(rounds)), 2),
+                    "max_round_seconds": max(
+                        [(r.get("elapsed_seconds") or 0.0) for r in rounds] or [0.0]),
+                }
+                self._svc.log({"summary/" + dataset + "/" + k: v
+                               for k, v in payload.items() if v is not None},
+                              step=len(rounds))
+            if checks:
+                self._svc.log({"checks/" + c["name"]: int(bool(c["pass"]))
+                               for c in checks}, step=0)
+        except Exception as exc:
+            self.error = str(exc)
+
+    def finish(self, result: dict) -> None:
+        if not self.enabled or self.run is None:
+            return
+        try:
+            self._svc.finish()
+        except Exception as exc:
+            self.error = str(exc)
 
 
 # --------------------------------------------------------------------------- #
@@ -1764,6 +2021,14 @@ def parse_args(argv=None):
     parser.add_argument("--stub", action="store_true",
                         help="offline stub model, no API calls (protocol smoke test)")
     parser.add_argument("--runs-dir", default=str(HERE / "runs"))
+    parser.add_argument("--swanlab-project", default=os.environ.get("SWANLAB_PROJECT"),
+                        help="SwanLab project name (host-side tracking)")
+    parser.add_argument("--swanlab-workspace", default=os.environ.get("SWANLAB_WORKSPACE"),
+                        help="SwanLab workspace name")
+    parser.add_argument("--swanlab-key", default=os.environ.get("SWANLAB_API_KEY"),
+                        help="SwanLab API key (or SWANLAB_API_KEY)")
+    parser.add_argument("--no-swanlab", action="store_true",
+                        help="disable SwanLab tracking")
     parser.add_argument("--no-libgomp-repair", action="store_true",
                         help="do not inject libgomp.so.1 (use on images that ship it)")
     parser.add_argument("--clean", action="store_true",
@@ -1795,6 +2060,16 @@ def main(argv=None) -> int:
     run_dir = Path(args.runs_dir) / run_id
     run_dir.mkdir(parents=True, exist_ok=True)
     log = RunLog(run_dir / "events.jsonl")
+
+    tracker = SwanTracker(
+        project=args.swanlab_project or "",
+        workspace=args.swanlab_workspace or "",
+        api_key=args.swanlab_key,
+        run_name="eval-" + run_id,
+        enabled=bool(args.swanlab_project) and not args.no_swanlab,
+    )
+    if tracker.error:
+        sys.stderr.write("SwanLab disabled: %s\n" % tracker.error)
 
     data_root = Path(args.data_root)
     splits = {}
@@ -1867,7 +2142,8 @@ def main(argv=None) -> int:
         for index in range(1, args.rounds + 1):
             host = VirtualHost(
                 sandbox=sandbox, split=split, llm=llm, log=log, run_id=run_id,
-                round_index=index, prompt=PROMPT, model_name=llm.model or args.model,
+                round_index=index, prompt=PROMPT,
+                model_name=llm.model or args.model or "stub-offline",
                 wall_seconds=args.wall_seconds, parent_receipt=parent,
                 artifacts=list(known_artifacts), state_sha256=state_sha,
                 state_present=state_present, timeout=args.timeout,
@@ -1876,9 +2152,14 @@ def main(argv=None) -> int:
                 rounds_per_dataset=args.rounds)
             host.artifact_store = artifact_store
             host.measured = measured
+            calls_before = len(llm.replies)
             outcome = host.run()
             outcome["round"] = index
             rounds.append(outcome)
+            tracker.log_round(dataset=key, round_index=index, outcome=outcome,
+                              baseline=baseline_metrics)
+            tracker.log_model_calls(dataset=key, round_index=index,
+                                    calls_before=calls_before, llm=llm)
             # Remember every artifact this round saw, so later rounds can
             # re-measure one the submission selects from history.
             artifact_store.update(host.candidates)
@@ -1899,6 +2180,14 @@ def main(argv=None) -> int:
                         target.write_bytes(raw)
         result["rounds_detail"][key] = rounds
 
+    tracker.log_summary(result, contest_checks(result))
+    tracker.finish(result)
+    result["swanlab"] = {
+        "enabled": tracker.enabled,
+        "project": args.swanlab_project,
+        "workspace": args.swanlab_workspace,
+        "error": tracker.error,
+    }
     result["llm"] = {"calls": llm.calls, "failures": llm.failures,
                      "total_tokens": llm.total_tokens,
                      "empty_content": llm.empty_content,

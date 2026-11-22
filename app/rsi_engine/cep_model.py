@@ -729,9 +729,17 @@ def load_bundle(model_dir, spec=None):
         meta = {}
     if spec is None:
         spec = meta.get("feature_spec")
-    if not isinstance(spec, dict):
-        raise ValueError("model_spec.json missing feature_spec")
     backbone = MLPBackbone.load(checkpoint)
+    if not isinstance(spec, dict):
+        # Frozen initial baseline: only the MLP checkpoint is shipped, with no
+        # feature spec and no expert pool. It is a plain MLP over the raw
+        # feature columns, so predict must run the backbone alone instead of
+        # failing. A trained candidate always carries model_spec.json, so this
+        # branch never applies to it.
+        no_spec = {"dataset_key": meta.get("dataset_key", ""),
+                   "profile": None, "__backbone_only__": True}
+        return backbone, CEPPool(backbone.meta["task"], backbone.meta["classes"],
+                                 alpha=0.0, feature_mode="full", base_dim=0), no_spec
     pool_path = model_dir / "cep_bundle.npz"
     pool = CEPPool.load(pool_path, backbone.meta["task"], backbone.meta["classes"],
                         meta.get("alpha", 0.0), spec)
@@ -749,12 +757,18 @@ def predict_one(vector, model_dir):
         _BUNDLE_CACHE[key] = cached
     backbone, pool, meta = cached
     x = np.asarray(vector, dtype=np.float64).reshape(1, -1)
-    x_aug = primitives.transform_features(x, meta["feature_spec"])
+    feature_spec = meta.get("feature_spec")
+    if meta.get("__backbone_only__") or not isinstance(feature_spec, dict):
+        # Frozen baseline: the MLP consumes the raw columns the checkpoint was
+        # trained on; there is no derived view and no expert pool.
+        x_aug = x
+    else:
+        x_aug = primitives.transform_features(x, feature_spec)
     if x_aug.shape[1] != len(backbone.meta["paths"]):
         raise ValueError("predict feature schema mismatch")
     base = backbone.predict(x_aug)
     final = pool.predict(backbone, x_aug, base)
-    if backbone.meta["task"] == "regression" and meta.get("feature_spec", {}).get("target_transform") == "sqrt":
+    if backbone.meta["task"] == "regression" and (feature_spec or {}).get("target_transform") == "sqrt":
         final = np.square(np.maximum(np.asarray(final, dtype=np.float64), 0.0))
     if backbone.meta["task"] == "classification":
         final = np.clip(final, 0, 1)

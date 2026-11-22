@@ -475,14 +475,49 @@ def predict(sample, model_dir):
 
 
 def _base_paths(model_dir):
+    """Feature paths for the artifact being predicted.
+
+    A trained candidate ships ``model_spec.json`` with its own base paths.
+    A frozen initial baseline has only ``checkpoint.npz``, so the schema must
+    come from the checkpoint's own ``metadata.paths`` — otherwise streaming
+    predict starts from an empty schema and every row fails with
+    "feature schema changed".
+    """
+    key = str(model_dir)
+    if key in _BASE_PATHS_CACHE:
+        return _BASE_PATHS_CACHE[key]
+    paths = None
     spec_path = Path(model_dir) / "model_spec.json"
     if spec_path.exists():
         try:
             meta = json.loads(spec_path.read_text(encoding="utf-8"))
-            return meta["base_paths"]
+            paths = meta.get("base_paths")
         except Exception:
-            pass
-    return _BASE_PATHS_CACHE.get(str(model_dir), [])
+            paths = None
+    if not paths:
+        paths = _checkpoint_paths(model_dir)
+    if paths:
+        _BASE_PATHS_CACHE[key] = paths
+    return paths or []
+
+
+def _checkpoint_paths(model_dir):
+    """Read the feature schema declared inside the selected checkpoint."""
+    artifact = os.environ.get("CONTEST_ARTIFACT_PATH", "")
+    candidates = []
+    if artifact and Path(artifact).is_file():
+        candidates.append(Path(artifact))
+    candidates.extend(sorted(Path(model_dir).glob("checkpoint*.npz")))
+    for candidate in candidates:
+        try:
+            with np.load(candidate, allow_pickle=False) as arrays:
+                meta = json.loads(str(arrays["metadata"]))
+            paths = meta.get("paths")
+            if isinstance(paths, list) and paths:
+                return paths
+        except Exception:
+            continue
+    return []
 
 
 _BASE_PATHS_CACHE = {}

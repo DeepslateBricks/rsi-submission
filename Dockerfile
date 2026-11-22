@@ -42,5 +42,8 @@ RUN mkdir -p /workspace && chown -R 65534:65534 /workspace
 USER 65534:65534
 WORKDIR /workspace
 
-ENTRYPOINT []
-CMD ["python3", "/app/harness.py", "describe"]
+# 与官方 example/Dockerfile 保持一致：平台以 `docker run <image> train|predict`
+# 的方式启动，参数会追加到 ENTRYPOINT 之后。写成 ENTRYPOINT [] + CMD 会让
+# `train` 被当成可执行文件（exec: "train": executable file not found）。
+ENTRYPOINT ["python3", "/app/harness.py"]
+CMD ["describe"]

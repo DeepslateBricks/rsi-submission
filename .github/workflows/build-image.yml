@@ -40,24 +40,73 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      # 冒烟检查：镜像能起来、协议自检正常、LightGBM 能导入。
-      # 镜像里是 ENTRYPOINT [] + CMD ["python3","/app/harness.py","describe"]，
-      # 直接 `docker run image describe` 会把 describe 当成可执行文件而失败，
-      # 必须显式给出 --entrypoint。
+      # 冒烟检查覆盖四类已发生过的事故：
+      # 1) 平台标准启动（ENTRYPOINT 追加子命令）+ SDK 文档启动（--entrypoint）
+      # 2) libgomp / LightGBM 导入（slim 基础镜像缺 OpenMP 运行库）
+      # 3) uid 65534 与 /app 可读性
+      # 4) 初始基线 predict（无 model_spec.json，特征路径必须来自 checkpoint
+      #    元数据——平台预检曾因 "feature schema changed" 拒绝训练）
       - name: Smoke test
         run: |
           IMG="${{ env.IMAGE_NAME }}:${{ steps.meta.outputs.sha }}"
 
-          echo "--- describe ---"
-          docker run --rm --entrypoint python3 "$IMG" /app/harness.py describe
+          echo "--- describe（平台标准启动） ---"
+          docker run --rm --network none "$IMG" describe
+
+          echo "--- describe（SDK 文档启动） ---"
+          docker run --rm --network none --entrypoint python3 "$IMG" /app/harness.py describe
 
           echo "--- libgomp / lightgbm ---"
-          docker run --rm --entrypoint sh "$IMG" -c \
+          docker run --rm --network none --entrypoint sh "$IMG" -c \
             'ls /usr/lib/x86_64-linux-gnu/libgomp.so.1 && python3 -c "import lightgbm, numpy, sklearn; print(\"lightgbm\", lightgbm.__version__)"'
 
           echo "--- 运行身份与 /app 可读 ---"
-          docker run --rm --entrypoint sh "$IMG" -c \
+          docker run --rm --network none --entrypoint sh "$IMG" -c \
             'id -u && test -r /app/harness.py && echo "/app readable"'
+
+          echo "--- 初始基线 predict（无 model_spec.json） ---"
+          # runner 的 python3 没有 numpy，checkpoint 生成放进镜像内执行。
+          # 镜像以 uid 65534 运行，临时目录必须放开写权限，否则生成静默失败、
+          # /model 下没有 checkpoint，predict 会报 feature schema changed。
+          TMP=$(mktemp -d)
+          chmod 777 "$TMP"
+          trap 'rm -rf "$TMP"' EXIT
+          docker run --rm --network none --entrypoint sh \
+            -v "$PWD/ci:/ci:ro" -v "$TMP:/out" "$IMG" -c \
+            'python3 /ci/make_checkpoint.py /out/ck_cl.npz classification \
+              && python3 /ci/make_checkpoint.py /out/ck_rg.npz regression'
+          mkdir -p "$TMP/model_cl" "$TMP/model_rg"
+          cp "$TMP/ck_cl.npz" "$TMP/model_cl/checkpoint.npz"
+          cp "$TMP/ck_rg.npz" "$TMP/model_rg/checkpoint.npz"
+
+          OUT_CL=$(printf '%s\n' '{"task":"classification","inputs":{"features":[0.1,0.2,0.3,0.4]}}' | \
+          docker run --rm -i --network none \
+            -v "$TMP/model_cl:/model:ro" \
+            -e CONTEST_ARTIFACT_PATH=/model/checkpoint.npz \
+            -e CONTEST_PREDICTION_CONTEXT='{"protocol":"contest.predict-context.v1","dataset_key":"A","task":"classification","artifact":{"checkpoint_paths":["checkpoint.npz"],"code_paths":[],"predict_argv":["python3","/app/harness.py","predict"]},"artifact_id":"smoke-cl"}' \
+            -e CONTEST_DATASET_KEY=A -e CONTEST_TASK=classification \
+            "$IMG" predict)
+          echo "$OUT_CL"
+          echo "$OUT_CL" | python3 -c '
+          import json, sys
+          rec = json.loads(sys.stdin.read())["outputs"]
+          assert isinstance(rec, list) and len(rec) == 2, rec
+          assert all(0.0 <= i["score"] <= 1.0 for i in rec), rec
+          print("classification baseline predict OK")'
+
+          OUT_RG=$(printf '%s\n' '{"task":"regression","inputs":{"features":[1.0,-2.0,3.0,0.5]}}' | \
+          docker run --rm -i --network none \
+            -v "$TMP/model_rg:/model:ro" \
+            -e CONTEST_ARTIFACT_PATH=/model/checkpoint.npz \
+            -e CONTEST_PREDICTION_CONTEXT='{"protocol":"contest.predict-context.v1","dataset_key":"B","task":"regression","artifact":{"checkpoint_paths":["checkpoint.npz"],"code_paths":[],"predict_argv":["python3","/app/harness.py","predict"]},"artifact_id":"smoke-rg"}' \
+            -e CONTEST_DATASET_KEY=B -e CONTEST_TASK=regression \
+            "$IMG" predict)
+          echo "$OUT_RG"
+          echo "$OUT_RG" | python3 -c '
+          import json, sys
+          v = json.loads(sys.stdin.read())["outputs"]["value"]
+          assert isinstance(v, (int, float)) and v >= 0.0, v
+          print("regression baseline predict OK")'
 
       # 镜像约 570MB，压缩后约 250MB。导出耗时几分钟，故只在手动触发时执行。
       - name: Export image
