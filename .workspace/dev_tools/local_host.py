@@ -189,13 +189,13 @@ def _load_dotenv(path="~/rsi-workspace/.env"):
 
 
 def _llm_settings():
-    """LLM 配置：支持 google_studio / openai / pytrio 三类 OpenAI-compatible 提供方。
+    """LLM 配置：支持 pytrio（默认）/ openai 两类 OpenAI-compatible 提供方。
 
     密钥与端点一律来自环境变量（不落盘、不进容器/候选）：
     - PYTRIO_API_KEY / RSI_LLM_API_KEY / OPENAI_API_KEY：API 密钥（任一存在即启用 live）
     - RSI_LLM_BASE_URL / OPENAI_BASE_URL：端点；PyTRiO 默认 https://pytrio.com
     - RSI_LLM_MODEL：模型名；pytrio 未指定时自动发现（优先 4B 档）
-    - RSI_LLM_PROVIDER：google_studio | openai | pytrio | auto（默认 auto，按变量推断）
+    - RSI_LLM_PROVIDER：pytrio | openai | auto（默认 auto，按变量推断）
     """
     _load_dotenv()
     config_path = Path(__file__).with_name("llm_config.json")
@@ -212,9 +212,9 @@ def _llm_settings():
     config["provider"] = os.environ.get("RSI_LLM_PROVIDER") or (
         "pytrio" if pytrio_key else
         "openai" if os.environ.get("OPENAI_API_KEY") or os.environ.get("OPENAI_BASE_URL")
-        else config.get("provider", "google_studio"))
+        else config.get("provider", "pytrio"))
     if config["provider"] == "pytrio":
-        # PyTRiO 通道忽略本地 llm_config 的 google 值：端点/模型只认环境变量或自身默认。
+        # PyTRiO 通道忽略本地 llm_config 的旧值：端点/模型只认环境变量或自身默认。
         config["base_url"] = (env_base or os.environ.get("PYTRIO_BASE_URL", "https://pytrio.com")).rstrip("/")
         config["model"] = env_model or ""
     return config
@@ -281,7 +281,7 @@ def _live_model(frame, start):
     }
     if "response_format" in frame and config["provider"] != "pytrio":
         body["response_format"] = frame["response_format"]
-    # PyTRiO 是平台内网关，默认不走本地代理；google/openai 提供方沿用配置代理。
+    # PyTRiO 是平台内网关，默认不走本地代理；openai 提供方沿用配置代理。
     use_proxy = config.get("proxy") and config["provider"] != "pytrio"
     opener = urllib.request.build_opener(
         urllib.request.ProxyHandler({"http": config.get("proxy"), "https": config.get("proxy")})
