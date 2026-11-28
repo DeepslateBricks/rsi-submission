@@ -1542,7 +1542,7 @@ class SwanTracker:
     Logging is best-effort: a tracking failure must never abort an evaluation.
     """
 
-    def __init__(self, *, project: str, workspace: str, api_key: str | None,
+    def __init__(self, *, project: str, workspace: str,
                  run_name: str, mode: str = "online", enabled: bool = True):
         self.enabled = enabled
         self.run = None
@@ -1553,8 +1553,9 @@ class SwanTracker:
         try:
             import swanlab  # imported lazily so eval.py keeps working without it
             self._svc = swanlab
-            if api_key:
-                os.environ["SWANLAB_API_KEY"] = api_key
+            # Key 只从环境变量 SWANLAB_API_KEY 读取（swanlab SDK 原生支持）。
+            # 不提供 CLI 传 key 的通道：SwanLab 运行页会展示进程启动命令，
+            # argv 里的 key 等于公开泄露。
             self.run = swanlab.init(
                 project=project,
                 workspace=workspace,
@@ -2110,8 +2111,8 @@ def parse_args(argv=None):
                         help="SwanLab project name (host-side tracking)")
     parser.add_argument("--swanlab-workspace", default=os.environ.get("SWANLAB_WORKSPACE"),
                         help="SwanLab workspace name")
-    parser.add_argument("--swanlab-key", default=os.environ.get("SWANLAB_API_KEY"),
-                        help="SwanLab API key (or SWANLAB_API_KEY)")
+    # SwanLab key 不设 CLI 参数：运行页会展示启动命令，argv 传 key 等于公开。
+    # 只从环境变量 SWANLAB_API_KEY 读取（swanlab SDK 原生支持）。
     parser.add_argument("--no-swanlab", action="store_true",
                         help="disable SwanLab tracking")
     parser.add_argument("--no-libgomp-repair", action="store_true",
@@ -2149,7 +2150,6 @@ def main(argv=None) -> int:
     tracker = SwanTracker(
         project=args.swanlab_project or "",
         workspace=args.swanlab_workspace or "",
-        api_key=args.swanlab_key,
         run_name="eval-" + run_id,
         enabled=bool(args.swanlab_project) and not args.no_swanlab,
     )

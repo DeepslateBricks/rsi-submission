@@ -33,9 +33,11 @@ export PYTRIO_API_KEY=trio_...
 python3 .eval/eval.py
 
 # 同步 SwanLab 实验记录（宿主侧，不进入提交镜像）
-python3 .eval/eval.py \
-  --swanlab-project rsi --swanlab-workspace <workspace> --swanlab-key <key>
-# 对应的环境变量：SWANLAB_PROJECT / SWANLAB_WORKSPACE / SWANLAB_API_KEY
+# key 只从环境变量 SWANLAB_API_KEY 读取——SwanLab 运行页会展示启动命令，
+# 写进 argv 的 key 等于公开泄露，因此不设 CLI 参数。
+export SWANLAB_API_KEY=...
+python3 .eval/eval.py --swanlab-project rsi --swanlab-workspace <workspace>
+# project / workspace 也可以用环境变量 SWANLAB_PROJECT / SWANLAB_WORKSPACE
 
 # 等价写法
 python3 .eval/eval.py --datasets A B C --rounds 10
