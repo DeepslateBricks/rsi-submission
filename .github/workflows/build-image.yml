@@ -2,7 +2,7 @@ name: Build Docker Image
 
 on:
   # 仅手动触发（Actions 页面 → Run workflow）。
-  # 不随 push/PR 自动运行：每次构建要打包约 250MB 的镜像 tar 作为产物，
+  # 不随 push/PR 自动运行：每次构建要打包约 126MB 的镜像 tar 作为产物，
   # 私有仓库的 artifact 存储额度有限。
   workflow_dispatch:
 
@@ -108,16 +108,18 @@ jobs:
           assert isinstance(v, (int, float)) and v >= 0.0, v
           print("regression baseline predict OK")'
 
-      # 镜像约 570MB，压缩后约 250MB。导出耗时几分钟，故只在手动触发时执行。
+      # 评测平台要求交付未压缩的 .tar（docker save 的 OCI 布局归档，
+      # `docker load -i xxx.tar` 直接可用）。导出耗时几分钟，故只在手动触发时执行。
       - name: Export image
         run: |
-          docker save "${{ env.IMAGE_NAME }}:${{ steps.meta.outputs.sha }}" \
-            | gzip -1 > image.tar.gz
-          ls -lh image.tar.gz
+          docker save -o image.tar \
+            "${{ env.IMAGE_NAME }}:${{ steps.meta.outputs.sha }}"
+          tar -tf image.tar | grep -E "oci-layout|index.json|manifest.json"
+          ls -lh image.tar
 
       - name: Upload image artifact
         uses: actions/upload-artifact@v4
         with:
           name: ${{ env.IMAGE_NAME }}-${{ steps.meta.outputs.sha }}
-          path: image.tar.gz
+          path: image.tar
           retention-days: 30
