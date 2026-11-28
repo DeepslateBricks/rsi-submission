@@ -217,6 +217,29 @@ class PhaseTwoTests(unittest.TestCase):
         # overall MSE: candidate 3.5 < 7.0 → 改善 → e>1
         self.assertGreater(value2, 1.05)
 
+    def test_class_evalue_matches_macro_f1_exactly(self):
+        """类级 e-process：均匀权重下 e>1 ⟺ macro-F1 改善（严格对应）。"""
+        from rsi_engine.diagnostics import class_losses
+        import numpy as np
+        classes = ["c0", "c1", "c2"]
+        y_true = np.array([0, 0, 1, 1, 2, 2])
+        # c0: tp1/fp1/fn1→0.5; c1: tp2/fp1/fn0→0.8; c2: tp1/fp0/fn1→2/3
+        # macro = 0.6556
+        pred_a = np.eye(3)[np.array([0, 1, 1, 1, 2, 0])]
+        pred_b = np.eye(3)[np.array([0, 0, 1, 1, 2, 2])]  # 全对 → macro 1.0
+        losses_a = class_losses(y_true, pred_a, classes)
+        losses_b = class_losses(y_true, pred_b, classes)
+        expected_macro = (0.5 + 0.8 + 2.0 / 3.0) / 3.0
+        self.assertAlmostEqual(sum(losses_a.values()) / 3.0, 1.0 - expected_macro, places=9)
+        from rsi_engine.gatekeeper import paired_evalue
+        value, blocks = paired_evalue(losses_b, losses_a, None)
+        self.assertEqual(blocks, 3)
+        # macro 0.6556 → 1.0 改善 → e 严格 > 1
+        self.assertGreater(value, 1.0)
+        # 反向（变差）必须 < 1
+        value_bad, _ = paired_evalue(losses_a, losses_b, None)
+        self.assertLess(value_bad, 1.0)
+
     def test_anchor_replay_governance_uses_frozen_oof_floor(self):
         """B 治理模式：候选 OOF 锚点略劣于父但优于冻结基线 → 放行。"""
         from rsi_engine.gatekeeper import decide
@@ -228,12 +251,18 @@ class PhaseTwoTests(unittest.TestCase):
                          {"rmse": 500.5}, {"rmse": 490.0}, losses, {"b1": 500.0},
                          "regression", state)
         self.assertIn("Track2-anchor-replay=PASS", verdict["reason"])
-        # 非 B 数据集（无治理 + 父锚点 490）: 候选 500.5 > 490*1.015 → 拦截
+        # 非 B 数据集（无治理 + 父锚点 490）：C 有 5% 锚点容差（树专家在
+        # OOF 协议中被截到 ≤150 棵，对重型树配方偏严），但真退化仍须拦截：
+        # 候选 560 > 490*1.05 → FAIL；500.5（+2.1%）在容差内 → PASS。
         state_c = {"dataset_key": "C", "anchor_basis": "group_oof"}
         verdict_c = decide({"rmse": 400.0}, {"rmse": 450.0}, {"rmse": 600.0},
-                           {"rmse": 500.5}, {"rmse": 490.0}, losses, {"b1": 500.0},
+                           {"rmse": 560.0}, {"rmse": 490.0}, losses, {"b1": 500.0},
                            "regression", state_c)
         self.assertIn("Track2-anchor-replay=FAIL", verdict_c["reason"])
+        verdict_c2 = decide({"rmse": 400.0}, {"rmse": 450.0}, {"rmse": 600.0},
+                            {"rmse": 500.5}, {"rmse": 490.0}, losses, {"b1": 500.0},
+                            "regression", state_c)
+        self.assertIn("Track2-anchor-replay=PASS", verdict_c2["reason"])
 
     def test_gate_blocks_extreme_overestimation_shift(self):
         from rsi_engine.gatekeeper import decide

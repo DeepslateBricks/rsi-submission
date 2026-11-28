@@ -308,11 +308,21 @@ def primitive_candidates(dataset_key):
             {"id": "group_dual", "profile": "sensor_group_log_rel", "epochs": 4, "lr": 0.002, "l2": 1e-4,
              "class_weight": 1.0, "experts": [], "alpha": 0.8, "logistic_c": 10.0,
              "views": ["l2_norm", "sensor_group_log_rel"], "view_weights": [0.65, 0.35],
-             "logit_bias": True, "effective_beta": 0.99},
+             "logit_bias": True, "effective_beta": 0.99,
+             "augment_gain_sigma": 0.0, "prior_strength": 0.3},
+            # 三视图 + 少数类过采样：v1 实测赢家 group_dual 在 Toluene（验证集仅 5 条）
+            # 与 Ammonia（0.995→0.939）上有明确回补空间；rel_norm 视图补足
+            # 全局幅值信息，oversample 缓解 Acetaldehyde（30 条）跨批次坍缩。
+            # lr=0.003 为离线网格峰值（0.002→0.7716，0.003→0.8567，0.004 回落）。
+            {"id": "group_triple", "profile": "sensor_group_log_rel", "epochs": 6, "lr": 0.003, "l2": 2e-4,
+             "class_weight": 1.0, "oversample": True, "experts": [], "alpha": 0.8, "logistic_c": 10.0,
+             "views": ["l2_norm", "sensor_group_log_rel", "rel_norm"],
+             "view_weights": [0.3, 0.45, 0.25], "logit_bias": True, "effective_beta": 0.99,
+             "augment_gain_sigma": 0.0, "prior_strength": 0.3},
             {"id": "group_log_rel", "profile": "sensor_group_log_rel", "epochs": 1, "lr": 1e-5,
              "l2": 0.0, "class_weight": 1.0, "experts": [], "alpha": 1.0, "logistic_c": 10.0,
              "views": ["sensor_group_log_rel"], "view_weights": [1.0], "logit_bias": True,
-             "effective_beta": 0.99},
+             "effective_beta": 0.99, "prior_strength": 0.3},
             {"id": "l2_domain", "profile": "l2_norm", "epochs": 1, "lr": 1e-5, "l2": 0.0,
              "class_weight": 1.0, "experts": ["logistic"], "alpha": 1.0,
              "feature_mode": "derived", "logistic_c": 10.0, "effective_beta": 0.99},
@@ -322,30 +332,52 @@ def primitive_candidates(dataset_key):
         ]
     if dataset_key == "B":
         return [
-            {"id": "shrink_reg", "profile": "scale_invariant", "epochs": 5, "lr": 0.0005,
-             "l2": 5e-3, "loss": "huber", "shrinkage": 0.55, "experts": ["ridge"], "alpha": 0.6,
-             "tree_params": {"n_estimators": 60, "max_depth": 2, "min_child_samples": 120,
-                             "colsample_bytree": 0.5, "reg_lambda": 50}},
+            # 高 RUL 样本加权（sample_weight_power）：全寿命验证集的大目标样本
+            # 在 RMSE 中平方占主导，而无权重训练会向中低段回归均值（v1 实测
+            # 78% 样本被低估、early_rmse 365-769）。离线网格的最优点在 ~1.0。
             {"id": "bearing_inv", "profile": "scale_invariant", "epochs": 4, "lr": 0.0008,
-             "l2": 2e-3, "loss": "mse", "shrinkage": 0.7, "experts": ["ridge", "lgbm"], "alpha": 0.7,
+             "l2": 2e-3, "loss": "mse", "shrinkage": 0.7, "sample_weight_power": 1.0, "experts": ["ridge", "lgbm"], "alpha": 0.7,
              "tree_params": {"n_estimators": 100, "max_depth": 3, "min_child_samples": 100,
                              "colsample_bytree": 0.6, "reg_lambda": 20}},
+            # 无加权盆地：v1 演化路径（549→476→353）从该配方出发；
+            # 加权盆地（bearing_inv）单轮更优（625→498）但多轮演化到达的
+            # 终点不同，两个盆地都提供给规划器，由 trial 实测裁决。
+            {"id": "bearing_base", "profile": "scale_invariant", "epochs": 4, "lr": 0.0008,
+             "l2": 2e-3, "loss": "mse", "shrinkage": 0.7, "sample_weight_power": 0.0, "experts": ["ridge", "lgbm"], "alpha": 0.7,
+             "tree_params": {"n_estimators": 100, "max_depth": 3, "min_child_samples": 100,
+                             "colsample_bytree": 0.6, "reg_lambda": 20}},
+            # shrink_reg + 高 RUL 加权：离线实测 459.2，B 的最强单轮起点。
+            {"id": "shrink_reg", "profile": "scale_invariant", "epochs": 5, "lr": 0.0005,
+             "l2": 5e-3, "loss": "huber", "shrinkage": 0.55, "sample_weight_power": 1.0,
+             "experts": ["ridge"], "alpha": 0.6,
+             "tree_params": {"n_estimators": 60, "max_depth": 2, "min_child_samples": 120,
+                             "colsample_bytree": 0.5, "reg_lambda": 50}},
+            {"id": "bearing_gbm", "profile": "scale_invariant", "epochs": 3, "lr": 0.0006,
+             "l2": 1e-3, "loss": "mse", "shrinkage": 0.85, "sample_weight_power": 0.0, "experts": ["lgbm"], "alpha": 0.85,
+             "tree_params": {"n_estimators": 250, "max_depth": 5, "num_leaves": 31,
+                             "min_child_samples": 60, "colsample_bytree": 0.8, "reg_lambda": 10}},
             {"id": "strong_reg", "profile": "channel_rel", "epochs": 4, "lr": 0.0006, "l2": 5e-3,
              "loss": "huber", "shrinkage": 0.8, "experts": ["ridge"], "alpha": 0.45},
         ]
     return [
         {"id": "regime_big", "profile": "regime", "epochs": 4, "lr": 0.0008, "l2": 1e-4,
-         "loss": "asym", "asym_weight": 2.0, "conservative_bias": 0.03,
+         "loss": "asym", "asym_weight": 1.5, "conservative_bias": 0.02, "sample_weight_power": 1.0,
+         "experts": ["ridge", "lgbm"], "alpha": 0.5,
+         "tree_params": {"n_estimators": 250, "max_depth": 5, "num_leaves": 31,
+                         "subsample": 0.8, "colsample_bytree": 0.8, "reg_lambda": 10}},
+        # 无加权盆地（v1 演化路径的起点形态）：与 regime_big 的 wp=0.5 盆地并存。
+        {"id": "regime_base", "profile": "regime", "epochs": 4, "lr": 0.0008, "l2": 1e-4,
+         "loss": "asym", "asym_weight": 2.0, "conservative_bias": 0.0, "sample_weight_power": 0.0,
          "experts": ["ridge", "lgbm"], "alpha": 0.5,
          "tree_params": {"n_estimators": 250, "max_depth": 5, "num_leaves": 31,
                          "subsample": 0.8, "colsample_bytree": 0.8, "reg_lambda": 10}},
         {"id": "regime_sqrt", "profile": "regime", "epochs": 4, "lr": 0.0008, "l2": 1e-4,
-         "loss": "asym", "asym_weight": 2.0, "conservative_bias": 0.02,
+         "loss": "asym", "asym_weight": 2.0, "conservative_bias": 0.02, "sample_weight_power": 0.0,
          "target_transform": "sqrt", "experts": ["ridge", "lgbm"], "alpha": 0.5,
          "tree_params": {"n_estimators": 250, "max_depth": 5, "num_leaves": 31,
                          "subsample": 0.8, "colsample_bytree": 0.8, "reg_lambda": 10}},
         {"id": "regime_xlarge", "profile": "regime", "epochs": 4, "lr": 0.0008, "l2": 1e-4,
-         "loss": "asym", "asym_weight": 2.0, "conservative_bias": 0.03,
+         "loss": "asym", "asym_weight": 2.0, "conservative_bias": 0.02, "sample_weight_power": 0.5,
          "experts": ["ridge", "lgbm"], "alpha": 0.5,
          "tree_params": {"n_estimators": 300, "max_depth": 6, "num_leaves": 63,
                          "subsample": 0.8, "colsample_bytree": 0.8, "reg_lambda": 8}},

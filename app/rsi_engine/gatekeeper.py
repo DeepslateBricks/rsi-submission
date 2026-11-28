@@ -1,11 +1,14 @@
 """Block-level e-process gate with mathematically consistent dual-track decision.
 
-e-process 语义（v3，样本加权）:
-  log(e) = clip( Σ_b w_b (L_parent,b - L_candidate,b) / (Σ_b w_b L_parent,b + 1e-9), -4, 4 )
-  其中 w_b = 块 b 的样本数占比。块损失均为逐样本均值损失（回归=MSE，分类=1-块内宏F1），
-  块按样本划分互不重叠，因此加权损失差严格对应整体主指标损失之差：
-  回归下 Δ 加权 = MSE_parent - MSE_candidate，e>1 ⟺ RMSE 改善；
-  分类下块损失为分组宏 F1（近似），另加一致性钳制兜底（见 decide）。
+e-process 语义（v4）:
+  log(e) = clip( Σ_i w_i (L_parent,i - L_candidate,i) / (Σ_i w_i L_parent,i + 1e-9), -4, 4 )
+  - 回归：i 为样本块（B=轴承/C=发动机），w_i = 块样本数占比，L = 块内 MSE。
+    块按样本划分互不重叠，加权损失差严格对应整体 MSE 之差，e>1 ⟺ RMSE 改善。
+  - 分类：i 为类别，w_i = 1/K 均匀，L = 1 − 该类 F1。Σ w_i·L_i = 1 − macro_F1
+    严格成立，e>1 ⟺ macro-F1 改善。v3 及之前用「样本块内宏 F1」近似，
+    块内类别构成会把整体 +10 分的候选拦在 e<1（stub 实测 0.714→0.821 被
+    e=0.945 拒绝），故 v4 改为类级分解。
+  一致性钳制保留作兜底：主指标未改善时强制 e=1。
 """
 import math
 
@@ -71,8 +74,13 @@ def _anchor_replay_ok(candidate_anchor, parent_anchor, frozen_anchor, task, stat
             limit_parent = max(parent, frozen) if task == "regression" else min(parent, frozen)
             basis += "+frozen_floor"
     if task == "regression":
-        ok = cand <= limit_parent * 1.015
-        detail = "cand=%.4f line=%.4f" % (cand, limit_parent * 1.015)
+        # OOF 锚点协议把树专家截到 ≤150 棵：对 250-300 棵的候选配方是系统性
+        # 偏严的近似（stub 实测 regime_big 配方 OOF 比裸 ridge 父配方高 2.5%，
+        # 而其真实验证 RMSE 改善 6.9%）。C 放宽到 5%，仍拦截真退化；
+        # B 走 overfitting 治理（frozen floor）不动。
+        margin = 0.05 if state.get("dataset_key") == "C" else 0.015
+        ok = cand <= limit_parent * (1.0 + margin)
+        detail = "cand=%.4f line=%.4f" % (cand, limit_parent * (1.0 + margin))
     else:
         ok = cand >= limit_parent * 0.985
         detail = "cand=%.4f line=%.4f" % (cand, limit_parent * 0.985)
@@ -141,7 +149,13 @@ def decide(candidate_metrics, parent_metrics, anchor_metrics,
         cand_over = (candidate_metrics or {}).get("overestimation_rate")
         parent_over = (parent_metrics or {}).get("overestimation_rate")
         if cand_over is not None:
-            ceiling = min(float(parent_over) + 0.15, 0.70) if parent_over is not None else 0.70
+            if state.get("dataset_key") == "B":
+                # B 的官方辅助指标只有 MAE（NASA 分数恒为 0），高估率不进得分；
+                # 尾部风险已由下方 late/early RMSE ×1.25 红线约束。v1 曾因
+                # parent+0.15 的过紧上限拒绝 RMSE -13.6 的真实改进，故放宽。
+                ceiling = min(float(parent_over) + 0.30, 0.65) if parent_over is not None else 0.65
+            else:
+                ceiling = min(float(parent_over) + 0.15, 0.70) if parent_over is not None else 0.70
             if float(cand_over) > ceiling:
                 imbalance_ok = False
                 reasons.append("Track2-imbalance=FAIL (overestimation %.3f > %.3f)" % (float(cand_over), ceiling))

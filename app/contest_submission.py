@@ -77,22 +77,37 @@ def _augmented_prediction(model, pool, spec, dataset):
 
 
 def _invert_prediction(prediction, spec):
-    """sqrt(y) 目标空间逆变换：模型头输出 sqrt 空间值，评估/对比统一回到原始空间。"""
+    """目标空间逆变换：模型头输出变换空间值，评估/对比统一回到原始空间。
+
+    sqrt：平方还原。clip（分段常值 RUL 标签）：模型从未见过 >cap 的标签，
+    其在 cap 之上的外推是噪声，直接截断到 cap——这正是 piecewise 标签的语义。
+    """
     prediction = np.asarray(prediction, dtype=np.float64)
-    if spec.get("target_transform") == "sqrt" and model_task_is_regression(spec):
+    if not model_task_is_regression(spec):
+        return prediction
+    transform = spec.get("target_transform")
+    if transform == "sqrt":
         return np.square(np.maximum(prediction, 0.0))
+    if transform == "clip":
+        cap = float(spec.get("target_clip_cap", 0.0) or 0.0)
+        if cap > 0:
+            return np.minimum(prediction, cap)
     return prediction
 
 
 def model_task_is_regression(spec):
-    """sqrt 逆变换仅对回归有意义；spec 本身不带 task，通过 dataset_key 判定。"""
+    """目标逆变换仅对回归有意义；spec 本身不带 task，通过 dataset_key 判定。"""
     return spec.get("dataset_key") in ("B", "C") or spec.get("task") == "regression"
 
 
-def _target_space_y(y, transform):
+def _target_space_y(y, transform, clip_cap=0.0):
     y = np.asarray(y, dtype=np.float64)
     if transform == "sqrt":
         return np.sqrt(np.maximum(y, 0.0))
+    if transform == "clip":
+        cap = float(clip_cap or 0.0)
+        if cap > 0:
+            return np.minimum(y, cap)
     return y
 
 
@@ -120,6 +135,7 @@ def _oof_anchor(dataset, spec, base_model, recipe, task, classes, dataset_key, n
     in-sample 过拟合误差误杀去过拟合候选。返回整体主指标（OOF 预测 vs 原始 y）。
     """
     transform = str(recipe.get("target_transform", "") or "")
+    clip_cap = float(recipe.get("target_clip_cap", 0.0) or 0.0)
     folds = group_folds(dataset.groups, n_splits=n_splits, seed=42)
     is_classification = task == "classification"
     oof = np.full((len(dataset), len(classes)), np.nan) if is_classification else np.full(len(dataset), np.nan)
@@ -143,7 +159,7 @@ def _oof_anchor(dataset, spec, base_model, recipe, task, classes, dataset_key, n
         try:
             fold_train_raw = _subset_dataset(dataset, train_index)
             fold_train = Dataset(**{**fold_train_raw.__dict__,
-                                    "y": _target_space_y(fold_train_raw.y, transform)})
+                                    "y": _target_space_y(fold_train_raw.y, transform, clip_cap)})
             fold_model = MLPBackbone(task, dataset.paths, classes if is_classification else [],
                                      fold_train.x, fold_train.y, hidden=hidden,
                                      seed=seed + int(fold))
@@ -238,8 +254,12 @@ def train(rnd: Round):
     parent_metrics = report["val"]
     parent_train_metrics = report["train"]
     parent_prediction = _augmented_prediction(parent_backbone, pool, spec, validation_ds)
-    parent_losses = diagnostics.block_losses(validation_ds.y, parent_prediction, validation_ds.groups,
-                                             task, classes)
+    if task == "classification":
+        # 类级 e-process：与宏 F1 严格对应（见 diagnostics.class_losses）。
+        parent_losses = diagnostics.class_losses(validation_ds.y, parent_prediction, classes)
+    else:
+        parent_losses = diagnostics.block_losses(validation_ds.y, parent_prediction, validation_ds.groups,
+                                                 task, classes)
     parent_transform = str(spec.get("target_transform", "") or "")
     log.info("round %d report=%s", rnd.round_index, json.dumps(report, ensure_ascii=False)[:900])
 
@@ -268,24 +288,34 @@ def train(rnd: Round):
                     primitives.fit_feature_spec(train_ds, requested_profile), train_ds.paths)
             else:
                 trial_spec = dict(spec)
-            # 目标空间：候选默认继承父模型空间，也可显式切换（sqrt / 原始）。
+            # 目标空间：候选默认继承父模型空间，也可显式切换（sqrt / clip / 原始）。
             transform = str(params.get("target_transform", trial_spec.get("target_transform", "")) or "")
             if transform in ("none", "raw"):
                 transform = ""
+            clip_cap = 0.0
+            if transform == "clip":
+                clip_cap = float(params.get("target_clip_cap",
+                                            trial_spec.get("target_clip_cap", 0.0)) or 0.0)
             if transform:
                 trial_spec["target_transform"] = transform
+                if clip_cap > 0:
+                    trial_spec["target_clip_cap"] = clip_cap
+                else:
+                    trial_spec.pop("target_clip_cap", None)
             else:
                 trial_spec.pop("target_transform", None)
+                trial_spec.pop("target_clip_cap", None)
             # 关键：从父模型的独立快照迁移。migrate 在路径一致时返回原对象，
             # 若不深拷贝，多个 trial 会共享并依次变异同一个父对象，
             # 导致「trial 评估的权重」与「序列化落盘的权重」不一致。
             model = migrate(copy.deepcopy(parent_backbone), trial_spec, parent_sha)
             train_ds_space = train_ds
             if task == "regression":
-                y_space = _target_space_y(train_ds.y, transform)
+                y_space = _target_space_y(train_ds.y, transform, clip_cap)
                 train_ds_space = Dataset(**{**train_ds.__dict__, "y": y_space})
-                if transform != parent_transform:
-                    # 切换目标空间时同步重建模型头归一化统计量。
+                parent_cap = float(spec.get("target_clip_cap", 0.0) or 0.0)
+                if transform != parent_transform or (transform == "clip" and clip_cap != parent_cap):
+                    # 切换目标空间（含 clip cap 变化）时同步重建模型头归一化统计量。
                     model.meta["target_mean"] = float(y_space.mean())
                     model.meta["target_scale"] = max(float(y_space.std()), 1.0)
             if params.get("shrinkage"):
@@ -304,6 +334,7 @@ def train(rnd: Round):
                            logit_bias=bool(params.get("logit_bias", False)),
                            asym_weight=float(params.get("asym_weight", 1.0)),
                            conservative_bias=float(params.get("conservative_bias", 0.0)),
+                           prior_strength=float(params.get("prior_strength", 0.3)),
                            class_balanced=bool(params.get("class_balanced", True)),
                            tree_params=params.get("tree_params"))
             val_prediction = _augmented_prediction(model, trial_pool, trial_spec, validation_ds)
@@ -312,8 +343,11 @@ def train(rnd: Round):
             train_prediction = _augmented_prediction(model, trial_pool, trial_spec, train_ds)
             train_metrics = diagnostics.evaluate(train_ds.y, train_prediction, task, classes,
                                                  rnd.dataset_key)
-            losses = diagnostics.block_losses(validation_ds.y, val_prediction, validation_ds.groups,
-                                              task, classes)
+            if task == "classification":
+                losses = diagnostics.class_losses(validation_ds.y, val_prediction, classes)
+            else:
+                losses = diagnostics.block_losses(validation_ds.y, val_prediction, validation_ds.groups,
+                                                  task, classes)
             result = {
                 "directory": trial_dir, "model": model, "pool": trial_pool, "spec": trial_spec,
                 "val_metrics": val_metrics, "train_metrics": train_metrics,
@@ -328,47 +362,90 @@ def train(rnd: Round):
             log.exception("trial %d failed", position)
             continue
 
-    if not trials:
-        raise RuntimeError("all sandbox trials failed")
+    # ── 选中提交内容 ────────────────────────────────────────────────
+    # 客观评分（平均性能提升/最差阶段/稳定性/恢复速度）按逐轮测量流计算：
+    # 明知劣于父代的候选会在流里砸出深谷，整轮失败更糟。因此：
+    #   - trials 全部失败/超时 → hold（提交父产物副本）；
+    #   - 最优 trial 实测仍劣于父代 → hold。
+    # hold 轮实测≈父代、判定 kept_parent、父链不变，下一轮从最优状态继续
+    # （恢复成本为零），运行流的形状保持平稳。
+    winner = None
+    hold_reason = None
+    if trials:
+        eligible = [item for item in trials
+                    if _sandbox_guard_ok(item["val_metrics"], rnd.dataset_key, task)]
+        winner = max(eligible or trials, key=lambda item: item["score"])
+        winner_primary = gatekeeper.primary_value(winner["val_metrics"], task)
+        parent_primary = gatekeeper.primary_value(parent_metrics, task)
+        if winner_primary is None or parent_primary is None:
+            hold_reason = "sandbox/parent 指标缺失"
+        elif task == "regression":
+            if winner_primary > parent_primary * 1.005:
+                hold_reason = "全部 trial 实测劣于父代（沙盒验证口径）"
+        elif winner_primary < parent_primary * 0.995:
+            hold_reason = "全部 trial 实测劣于父代（沙盒验证口径）"
+    else:
+        hold_reason = "全部探索性 trial 失败或超出时限"
 
-    eligible = [item for item in trials
-                if _sandbox_guard_ok(item["val_metrics"], rnd.dataset_key, task)]
-    winner = max(eligible or trials, key=lambda item: item["score"])
     candidate_dir = work / ("candidate_r%d" % int(rnd.round_index))
     if candidate_dir.exists():
         shutil.rmtree(candidate_dir)
     candidate_dir.mkdir()
-    winner["model"].save(candidate_dir / "checkpoint.npz")
-    winner["pool"].serialize(candidate_dir / "cep_bundle.npz")
-    model_spec = {
-        "format": "rsi.model-spec.v1", "task": task, "dataset_key": rnd.dataset_key,
-        "classes": classes, "base_paths": train_ds.paths, "feature_spec": winner["spec"],
-        "alpha": winner["pool"].alpha, "experts": [expert["kind"] for expert in winner["pool"].experts],
-        "cep_feature_mode": winner["pool"].feature_mode, "cep_base_dim": winner["pool"].base_dim,
-        "migration": winner["model"].meta.get("migration", {}),
-        "migrated_from_sha256": parent_sha, "round_index": int(rnd.round_index),
-    }
-    (candidate_dir / "model_spec.json").write_text(
-        json.dumps(model_spec, ensure_ascii=False, sort_keys=True, allow_nan=False), encoding="utf-8")
 
-    proposal = winner["proposal"]
+    if winner is not None and hold_reason is None:
+        winner["model"].save(candidate_dir / "checkpoint.npz")
+        winner["pool"].serialize(candidate_dir / "cep_bundle.npz")
+        model_spec = {
+            "format": "rsi.model-spec.v1", "task": task, "dataset_key": rnd.dataset_key,
+            "classes": classes, "base_paths": train_ds.paths, "feature_spec": winner["spec"],
+            "alpha": winner["pool"].alpha, "experts": [expert["kind"] for expert in winner["pool"].experts],
+            "cep_feature_mode": winner["pool"].feature_mode, "cep_base_dim": winner["pool"].base_dim,
+            "migration": winner["model"].meta.get("migration", {}),
+            "migrated_from_sha256": parent_sha, "round_index": int(rnd.round_index),
+        }
+        (candidate_dir / "model_spec.json").write_text(
+            json.dumps(model_spec, ensure_ascii=False, sort_keys=True, allow_nan=False), encoding="utf-8")
+        proposal = winner["proposal"]
+        checkpoint_paths = ["checkpoint.npz", "cep_bundle.npz", "model_spec.json"]
+    else:
+        # hold：父产物逐字节副本，记录如实写明原因。
+        checkpoint_paths = []
+        for name in dict.fromkeys(_declared_parent_files(rnd) or ["checkpoint.npz"]):
+            try:
+                shutil.copy2(rnd.parent.path(name), candidate_dir / name)
+                checkpoint_paths.append(name)
+            except Exception as exc:
+                log.warning("hold copy %s failed: %s", name, exc)
+        checkpoint_paths = checkpoint_paths or ["checkpoint.npz"]
+        proposal = {
+            "hypothesis": "本轮无实测优于父代的探索结果；保持已验证最优父配置。",
+            "change_summary": "hold：候选=父产物副本（%s）；原因=%s。" % (
+                ",".join(checkpoint_paths), hold_reason),
+            "primitive_id": "hold_parent",
+            "params": {},
+            "seed": 42 + int(rnd.round_index),
+        }
+        log.info("round %d hold: %s", int(rnd.round_index), hold_reason)
+
     submitted = rnd.submit_candidate(
         candidate_dir,
         hypothesis=proposal["hypothesis"],
         change_summary=proposal["change_summary"],
-        configuration={"primitive_id": proposal["primitive_id"], "params": proposal["params"],
+        configuration={"primitive_id": proposal["primitive_id"], "params": proposal.get("params", {}),
                        "router_action": action, "diagnostic_regime": report["drift_regime"],
-                       "training": winner["training"], "round_index": int(rnd.round_index)},
+                       "training": (winner or {}).get("training"), "hold_reason": hold_reason,
+                       "round_index": int(rnd.round_index)},
         seed=int(proposal["seed"]),
-        checkpoint_paths=["checkpoint.npz", "cep_bundle.npz", "model_spec.json"],
+        checkpoint_paths=checkpoint_paths,
         code_paths=[],
         predict_argv=PREDICT_ARGV,
     )
     summary = submitted.get("summary") or {}
     measured = summary.get("metrics") if isinstance(summary, dict) else None
     if not isinstance(measured, dict):
-        measured = winner["val_metrics"]
+        measured = (winner or {}).get("val_metrics") or parent_metrics
     anchor_metrics = (state.get("frozen_anchor") or {}).get("metrics")
+    measured_better = gatekeeper.better(measured, parent_metrics, task, 0.0)
     # Anchor-replay 基准：回归任务使用 Group-CV OOF（逐折重训、同协议），分类沿用 in-sample。
     if task == "regression":
         state["anchor_basis"] = "group_oof"
@@ -377,40 +454,51 @@ def train(rnd: Round):
         budget_ok = time.monotonic() < deadline - max(30.0, wall * 0.1)
         parent_recipe = {"epochs": 2, "lr": 0.001, "l2": 1e-4, "loss": "mse",
                          "experts": _pool_kinds(pool), "alpha": pool.alpha,
-                         "tree_params": {}, "target_transform": parent_transform}
+                         "tree_params": {}, "target_transform": parent_transform,
+                         "target_clip_cap": float(spec.get("target_clip_cap", 0.0) or 0.0)}
         # 父配方 OOF 缓存：父未变化（回滚轮）直接复用，免去每轮 3 折从零重训。
         cache = state.get("parent_anchor_oof_cache") or {}
         cache_key = parent_sha or str(rnd.parent.artifact_id)
         parent_anchor_metrics = None
         if cache.get("key") == cache_key and cache.get("metrics"):
             parent_anchor_metrics = cache["metrics"]
-        elif budget_ok:
+        elif budget_ok and (measured_better or int(rnd.round_index) == 1):
+            # 资源效率：实测未优于父代时判定必为 ROLLBACK，父锚点只在
+            # 首轮（冻结锚点初始化）或可能 ACCEPT 时才值得 3 折重训。
             parent_anchor_metrics = _oof_anchor(train_ds, spec, parent_backbone, parent_recipe,
                                                 task, classes, rnd.dataset_key)
             if parent_anchor_metrics is not None:
                 state["parent_anchor_oof_cache"] = {"key": cache_key, "metrics": parent_anchor_metrics}
-        candidate_recipe = dict(winner["proposal"]["params"])
-        candidate_recipe["target_transform"] = str(winner["spec"].get("target_transform", "") or "")
         candidate_anchor_metrics = None
-        if budget_ok:
+        if measured_better and winner is not None and budget_ok:
+            candidate_recipe = dict(winner["proposal"]["params"])
+            candidate_recipe["target_transform"] = str(winner["spec"].get("target_transform", "") or "")
+            candidate_recipe["target_clip_cap"] = float(winner["spec"].get("target_clip_cap", 0.0) or 0.0)
             candidate_anchor_metrics = _oof_anchor(train_ds, winner["spec"], winner["model"],
                                                    candidate_recipe, task, classes, rnd.dataset_key)
         if parent_anchor_metrics is None:
             parent_anchor_metrics = parent_train_metrics
             state["anchor_basis"] = "group_oof_fallback_insample"
         if candidate_anchor_metrics is None:
-            candidate_anchor_metrics = winner["train_metrics"]
-            state["anchor_basis"] = "group_oof_fallback_insample"
+            candidate_anchor_metrics = (winner or {}).get("train_metrics") or parent_train_metrics
+            if winner is not None:
+                state["anchor_basis"] = "group_oof_fallback_insample"
         if int(rnd.round_index) == 1:
             state["frozen_anchor_oof"] = {"metrics": parent_anchor_metrics}
     else:
         state["anchor_basis"] = "insample"
-        candidate_anchor_metrics = winner["train_metrics"]
+        candidate_anchor_metrics = (winner or {}).get("train_metrics") or parent_train_metrics
         parent_anchor_metrics = parent_train_metrics
-    val_weights = diagnostics.block_weights(validation_ds.groups)
+    if task == "classification":
+        # 类级 e-process 用均匀权重（1/K，paired_evalue 默认），与宏 F1 严格对应；
+        # 块权重字典的键是样本块名，对类级损失会全部落空（weight=0 → e=1）。
+        val_weights = None
+    else:
+        val_weights = diagnostics.block_weights(validation_ds.groups)
+    candidate_losses = (winner or {}).get("losses") or parent_losses
     verdict = gatekeeper.decide(measured, parent_metrics, anchor_metrics,
                                 candidate_anchor_metrics, parent_anchor_metrics,
-                                winner["losses"], parent_losses, task, state,
+                                candidate_losses, parent_losses, task, state,
                                 candidate_weights=val_weights, parent_weights=val_weights)
     decision = verdict["decision"]
     selected = submitted["artifact_id"]
@@ -444,7 +532,7 @@ def train(rnd: Round):
     router.update(action, context, reward)
     state["router"] = router.serialize()
     evoguard_update(state, decision, proposal["primitive_id"], gain,
-                    winner["cpu_seconds"], int(rnd.round_index))
+                    (winner or {}).get("cpu_seconds", 0.0), int(rnd.round_index))
     store.event({"round": int(rnd.round_index), "action": action, "decision": decision,
                  "primitive": proposal["primitive_id"], "gain": gain,
                  "metrics": measured, "e_value": verdict["e_value"], "reason": verdict["reason"]})
@@ -453,19 +541,39 @@ def train(rnd: Round):
     log.info("round %d verdict=%s %s", rnd.round_index, decision, verdict["reason"])
     store.save()
 
-    rnd.finish(
-        selected_artifact_id=selected,
-        hypothesis=proposal["hypothesis"],
-        change_summary=proposal["change_summary"],
-        reason="诊断漂移=%s；路由=%s；平台指标=%s；父指标=%s；%s" % (
-            report["drift_regime"], action, measured, parent_metrics, verdict["reason"]),
-        configuration={"primitive_id": proposal["primitive_id"], "params": proposal["params"],
-                       "router_action": action, "diagnostic_regime": report["drift_regime"],
-                       "gate": verdict},
-        seed=int(proposal["seed"]),
-        history_ids=[item["id"] for item in history],
-        model_call_ids=list(rnd.call_ids),
-    )
+    try:
+        rnd.finish(
+            selected_artifact_id=selected,
+            hypothesis=proposal["hypothesis"],
+            change_summary=proposal["change_summary"],
+            reason="诊断漂移=%s；路由=%s；平台指标=%s；父指标=%s；%s" % (
+                report["drift_regime"], action, measured, parent_metrics, verdict["reason"]),
+            configuration={"primitive_id": proposal["primitive_id"], "params": proposal.get("params", {}),
+                           "router_action": action, "diagnostic_regime": report["drift_regime"],
+                           "hold_reason": hold_reason, "gate": verdict},
+            seed=int(proposal["seed"]),
+            history_ids=[item["id"] for item in history],
+            model_call_ids=list(rnd.call_ids),
+        )
+    except Exception:
+        # 判定/收尾阶段的意外异常不应让整轮以 PARTICIPANT_EXCEPTION 告终
+        # （失败轮在客观评分的稳定性与恢复速度上代价最高）。降级为最小
+        # finish：保守保留父产物。若连降级 finish 都失败，只能如实上抛。
+        log.exception("gate/finish failed; emitting degraded finish")
+        try:
+            rnd.finish(
+                selected_artifact_id=rnd.parent.artifact_id,
+                hypothesis="本轮判定阶段发生异常，保守保留父产物。",
+                change_summary="degraded finish：判定阶段异常，selected=parent。",
+                reason="gate/finish 异常降级：selected=parent",
+                configuration={"primitive_id": "hold_parent", "degraded": True},
+                seed=int(proposal["seed"]),
+                history_ids=[item["id"] for item in history],
+                model_call_ids=list(rnd.call_ids),
+            )
+        except Exception:
+            log.exception("degraded finish failed")
+            raise
 
 
 def predict(sample, model_dir):

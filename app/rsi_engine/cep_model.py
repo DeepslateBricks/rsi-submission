@@ -302,6 +302,9 @@ def train_backbone(model, dataset, spec, cfg, seed):
     else:
         weights = None
     best_snapshot, best_score, stale = None, float("inf"), 0
+    aug_sigma = float(cfg.get("augment_gain_sigma", 0.0) or 0.0)
+    aug_block = max(1, int(cfg.get("augment_block_size", 8) or 8))
+    weight_power = float(cfg.get("sample_weight_power", 0.0) or 0.0)
     for epoch in range(epochs):
         progress = epoch / max(1, epochs - 1)
         lr = lr_base * (0.05 + 0.95 * 0.5 * (1 + math.cos(math.pi * progress)))
@@ -310,6 +313,15 @@ def train_backbone(model, dataset, spec, cfg, seed):
         for start in range(0, len(order), batch_size):
             indices = order[start:start + batch_size]
             batch = x[indices]
+            if aug_sigma > 0 and batch.shape[1] >= aug_block:
+                # 漂移增广（e-nose 文献的标准域泛化手段）：传感器漂移以
+                # 乘性增益误差为主，训练时对每个传感器块（A: 16×8，块=8 通道）
+                # 施加对数正态增益扰动，模拟未见批次的漂移方向，防止跨批次
+                # 判别方向过拟合到训练批次的特定增益。
+                n_blocks = int(math.ceil(batch.shape[1] / aug_block))
+                rng_aug = np.random.default_rng(np.random.SeedSequence([int(seed), epoch, start]))
+                gains = np.exp(rng_aug.normal(0.0, aug_sigma, size=(len(indices), n_blocks)))
+                batch = batch * np.repeat(gains, aug_block, axis=1)[:, :batch.shape[1]]
             expected = target[indices]
             hidden, logits = model.forward(batch)
             if meta["task"] == "classification":
@@ -326,7 +338,19 @@ def train_backbone(model, dataset, spec, cfg, seed):
                 error = logits[:, 0] - expected
                 sample_weights = np.ones_like(error)
                 if loss_name == "asym":
-                    sample_weights = np.where(error < 0, float(cfg.get("asym_weight", 2.0)), 1.0)
+                    # error = pred - target：error>0 即高估剩余寿命，按赛题语义
+                    # （高估惩罚更大）加权。v1 这里误写为 error<0（惩罚低估），
+                    # 与 ridge/lgbm 残差专家的 asym 方向相反，导致 C 组候选
+                    # 系统性高估（overestimation_rate≈0.55、NASA 分数巨大）。
+                    sample_weights = np.where(error > 0, float(cfg.get("asym_weight", 2.0)), 1.0)
+                if weight_power > 0:
+                    # 高 RUL 样本加权：RMSE 对大目标样本的误差平方占主导，
+                    # 按原始目标相对均值加权（clip 防爆），让模型不再向
+                    # 中低段回归均值而牺牲高 RUL 段。
+                    raw = dataset.y[indices]
+                    rel = np.maximum(raw, 1e-6) / max(1e-9, float(np.mean(np.maximum(dataset.y, 1e-6))))
+                    sample_weights = sample_weights * np.clip(np.power(rel, weight_power), 0.2, 8.0)
+                    sample_weights = sample_weights / max(1e-9, float(np.mean(sample_weights)))
                 delta = (2.0 * error * sample_weights / len(indices))[:, None]
                 if loss_name == "huber":
                     delta = np.clip(delta, -0.5, 0.5)
@@ -399,7 +423,8 @@ class CEPPool:
         probabilities /= probabilities.sum(axis=1, keepdims=True)
         return probabilities
 
-    def _fit_views(self, dataset, views, view_weights, logistic_c, logit_bias, seed):
+    def _fit_views(self, dataset, views, view_weights, logistic_c, logit_bias, seed,
+                   prior_strength=0.3):
         from sklearn.linear_model import LogisticRegression
         from sklearn.metrics import f1_score
         from .contracts import group_folds
@@ -466,8 +491,10 @@ class CEPPool:
                             best_score, best_value = score, candidate
                     bias[class_index] = best_value
             # Class-prior correction from train counts only: lift the minority
-            # class that OOF macro-F1 optimization tends to suppress.
-            prior = 0.3 * np.log(counts.max() / np.maximum(counts, 1.0))
+            # class that OOF macro-F1 optimization tends to suppress. 强度可由
+            # 规划器调参（prior_strength）：过强会牺牲多数类（v1 中 Ammonia
+            # 0.995→0.939 的回退即与先验抬升过强/偏置搜索互相挤压有关）。
+            prior = float(prior_strength) * np.log(counts.max() / np.maximum(counts, 1.0))
             self.logit_bias = np.clip(bias + prior, -2.5, 2.5)
         return self
 
@@ -488,7 +515,8 @@ class CEPPool:
 
     def fit(self, model, dataset, spec, kinds, seed, alpha=None, feature_mode=None, base_dim=None,
             logistic_c=0.5, views=None, view_weights=None, logit_bias=False,
-            asym_weight=1.0, conservative_bias=0.0, class_balanced=True, tree_params=None):
+            asym_weight=1.0, conservative_bias=0.0, prior_strength=0.3,
+            class_balanced=True, tree_params=None):
         cfg_trees = dict(tree_params or {})
         if feature_mode:
             self.feature_mode = str(feature_mode)
@@ -497,7 +525,8 @@ class CEPPool:
         self.asym_weight = float(asym_weight)
         self.residual_bias = -abs(float(conservative_bias)) * max(1e-9, float(np.std(dataset.y)))
         if views and self.task == "classification":
-            return self._fit_views(dataset, views, view_weights, logistic_c, logit_bias, seed)
+            return self._fit_views(dataset, views, view_weights, logistic_c, logit_bias,
+                                   seed, prior_strength)
         from sklearn.linear_model import LogisticRegression, Ridge
         try:
             import lightgbm as lgb
@@ -768,8 +797,16 @@ def predict_one(vector, model_dir):
         raise ValueError("predict feature schema mismatch")
     base = backbone.predict(x_aug)
     final = pool.predict(backbone, x_aug, base)
-    if backbone.meta["task"] == "regression" and (feature_spec or {}).get("target_transform") == "sqrt":
-        final = np.square(np.maximum(np.asarray(final, dtype=np.float64), 0.0))
+    if backbone.meta["task"] == "regression":
+        target_transform = (feature_spec or {}).get("target_transform")
+        if target_transform == "sqrt":
+            final = np.square(np.maximum(np.asarray(final, dtype=np.float64), 0.0))
+        elif target_transform == "clip":
+            # 分段常值 RUL 标签：训练目标封顶在 cap，预测同样截断（见
+            # contest_submission._invert_prediction 的同语义实现）。
+            cap = float((feature_spec or {}).get("target_clip_cap", 0.0) or 0.0)
+            if cap > 0:
+                final = np.minimum(np.asarray(final, dtype=np.float64), cap)
     if backbone.meta["task"] == "classification":
         final = np.clip(final, 0, 1)
         final = final / final.sum(axis=1, keepdims=True)

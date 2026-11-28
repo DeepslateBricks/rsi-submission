@@ -392,3 +392,149 @@ python3 .eval/eval.py --no-libgomp-repair --image rsi-submission:2.0
 其中 `events.jsonl` 记录每一帧协议、每一次模型调用与每一次独立判定。
 
 —— 复核与修复记录，追加于 2026-11-19。
+
+## A.7 V2 优化（2026-11-28）：文献驱动的指标改进
+
+背景：榜单成绩分布显示 A 组有 15 支队伍 Macro-F1 > 0.9（我们 0.8876）、
+B 组有 10 支队伍 RMSE < 300（我们 352.96）、C 组前 3 名进入 40–45 区间
+（我们 46.88）。本轮以文献检索 + 离线台架实证的方式优化方法本身。
+
+### A.7.1 文献依据
+
+- **分段线性 RUL 标签**（C-MAPSS 经典配方，cap≈125）：[Improved piecewise linear degradation model (IEEE)](https://ieeexplore.ieee.org/document/9874872)、[Change-point labeling & PwL review (MDPI)](https://www.mdpi.com/2076-3417/13/21/11893)、[PwL cap=125 (PLOS One)](https://journals.plos.org/plosone/article?id=10.1371/journal.pone.0347312)。
+- **LightGBM/集成在 C-MAPSS 的竞争力**：[Stacking ensemble (arXiv)](https://arxiv.org/html/2608.27940v1)。
+- **e-nose 批次漂移 = 域偏移**：[Drift compensation via DA-ELM (Zhang 2015)](https://research.polyu.edu.hk/en/publications/domain-adaptation-extreme-learning-machines-for-drift-compensatio)、[SMOTE 增广 + calibration transfer (PMC)](https://pmc.ncbi.nlm.nih.gov/articles/PMC12845625)、[Knowledge distillation drift compensation (arXiv)](https://arxiv.org/html/2507.17071v1)。
+- **XJTU-SY 轴承 RUL 特征工程**：[Multi-domain features + TCN (MDPI)](https://www.mdpi.com/2076-3417/14/6/2354)。
+
+### A.7.2 修复的真实缺陷（三个，均由离线台架暴露）
+
+1. **MLP `asym` 损失符号反了**（`cep_model.py` train_backbone）：`error<0`
+   （低估）被当作高估惩罚，与 ridge/lgbm 残差专家（惩罚 `residual<0` 即
+   高估）方向相反，也与 C 赛题「高估惩罚更大」相反。后果：C 组候选系统性
+   高估（overestimation_rate≈0.55，NASA 分数虚大）。修复后 C 单轮 trial
+   NASA 从 10.3M 降至 7.8M（基线 14.1M）。
+2. **分类 e-process 与宏 F1 不对应**（`gatekeeper.py` v3 块级近似）：stub 实测
+   整体宏 F1 0.714→0.821 的候选被 `e=0.945` 拦截——「样本块内宏 F1」的加权
+   损失差与整体宏 F1 只是近似对应，块内类别构成会重加权。v4 改为**类级分解**
+   （`diagnostics.class_losses`：L_c = 1−F1_c，均匀权重 w_c=1/K，严格对应
+   1−macro_F1）。修复中连带发现并修掉调用点把块权重字典传给类级损失的键不匹配
+   bug（全部 weight 落 0 → e 恒为 1）。
+3. **门控误杀真实改进**：B 的失衡上限 `parent+0.15` 曾拒绝 RMSE −13.6 的候选
+   （overestimation 0.51 > 0.38；B 官方不计该辅助指标）；C 的 anchor-replay
+   1.5% 容差对 ≤150 棵截断协议下的重型树配方过严（stub 实测 6.9% 的真实
+   RMSE 改进被拦）。分别放宽为 B: `parent+0.30`（cap 0.65）、C: 5% 容差；
+   尾部红线（late/early ×1.25、NASA guard、沙盒 0.70 硬顶）全部保留。
+
+### A.7.3 新原语与新旋钮（全部经离线网格验证）
+
+| 改动 | 数据集 | 离线实证（从初始基线父代单轮） |
+| --- | --- | --- |
+| `group_triple`：三视图（+rel_norm）+ 少数类过采样 + prior_strength 可调 | A | 0.7716 → **0.8567**（lr=0.003；Acetaldehyde 0.07→0.92） |
+| `sample_weight_power`：高 RUL 样本按 `rel^power` 加权（RMSE 大目标平方占主导） | B | 625.7 → **498.5**（power=1.0；wp>1.5 回落） |
+| `bearing_gbm`：LightGBM 主导残差专家 | B | 582.8（作多样性备选） |
+| `augment_gain_sigma`：逐传感器对数正态增益增广（e-nose 域泛化） | A | 单独启用无增益（保留为可调旋钮，默认 0） |
+| `conservative_bias` 默认下调（asym 修复后不再需要双重压低） | C | 50.55 → 49.90（bias 0.03→0） |
+| `regime_big/regime_xlarge` 默认 wp=0.5 | C | 50.55 → 49.38 |
+
+**反直觉结论（重要）**：文献标准的分段常值 RUL 标签（piecewise-clip）在
+本赛题的**全寿命验证集上实测有害**（B：noclip 625.7 < cap800 650.4 < cap150
+731.3，单调；C：cap130 65.8 vs noclip 50.6）。原因：本验证集含真实 RUL 高达
+2537 分钟/542 循环的全寿命快照，健康段条件均值并非低平台，强行截断制造系统
+性低估。已实现 `target_transform: "clip"` 代码路径并验证正确性，但**原语已从
+候选列表移除**；若未来评测协议改为截断序列（官方 C-MAPSS 测试式），可重新启用。
+
+### A.7.4 离线台架
+
+`.eval/lab_offline.py`：不经 LLM/RPC 直接复用生产 trial 管线（同一套
+spec/migrate/target-space/CEPPool/诊断代码）在公开验证集上测量任意配方，
+用于额度消耗前的原语实证。用法见文件头注释。
+
+stub 端到端冒烟（无 LLM，模板提案）经上述修复后：A 0.7140→0.8070（1 轮）、
+B 681.16→498.52（1 轮）、C 52.87→49.27（1 轮），与离线台架预测一致。
+
+**A.7 全量实测（2026-11-28，Qwen3.5-4B，30 轮）**：A 0.8876→**0.8967**（+0.9 分，
+第 3 轮到达），但 B 352.96→429.08、C 46.88→48.51 反而退步——`sample_weight_power`
+默认值改变了演化盆地，LLM 在新盆地里 7-8 轮原地打转；且 A 出现 2 轮
+PARTICIPANT_EXCEPTION（12288 token 重试超时拖垮整轮），「运行稳定性」未通过。
+结论：单轮更优的默认配方 ≠ 多轮演化的更优盆地；随后 A.8 给两个数据集补回
+无加权盆地并修复流稳定性。
+
+## A.8 评分维度对齐（2026-11-28 第二轮）：逐轮测量流形状优化
+
+`main.md:23` 的客观评分（平均性能提升 15、最差阶段与恢复速度 10、稳定性 5、
+资源效率 5）以**逐轮测量流**为载体：明知劣于父代的候选在流里砸出的深谷、
+以及整轮 PARTICIPANT_EXCEPTION，会同时砸掉平均提升/最差阶段/稳定性/恢复四项。
+本轮改造（`contest_submission.py` / `aide_search.py` / `eval.py`）：
+
+1. **hold 机制**：trials 全部失败/超时、或最优 trial 实测仍劣于父代（>0.5% 噪声带）
+   时，不再提交劣化候选，而是提交**父产物逐字节副本**（`primitive_id=hold_parent`，
+   change_summary 如实写明原因）。hold 轮实测≈父代、判定 kept_parent、父链不变，
+   运行流无深谷；下一轮从最优状态继续，恢复成本为零。trials 全部失败也不再
+   raise 整轮失败。stub 验证：hold 轮流形完全平稳（最差轮变化 0.0%）。
+2. **降级 finish**：判定/收尾阶段意外异常时降级为最小 finish（selected=parent），
+   不让整轮以 PARTICIPANT_EXCEPTION 告终；只有降级 finish 本身也失败才上抛。
+3. **锚点短路（资源效率）**：宿主实测未优于父代时判定必为 ROLLBACK，
+   跳过候选 OOF 锚点（3 折重训）；父锚点也只在首轮（冻结锚点初始化）或可能
+   ACCEPT 时计算。
+4. **重试阶梯**：planner 重试从「预算翻倍（思考）」改为三级——原预算 → 翻倍
+   → **关闭思考直出**（预算被 reasoning 吃光时拿到空 content，与其再烧长思考
+   不如直接要答案），并加 deadline 保护。
+5. **提案补齐**：LLM 只回 1 条有效提案时不再整批丢弃，保留该提案并补足模板
+   提案到 2-3 条。
+6. **B/C 双盆地**：新增 `bearing_base`（B，无加权盆地，v1 演化 549→476→353
+   的起点形态）与 `regime_base`（C，无加权无偏置，asym 修复后单轮 49.90），
+   与加权盆地并存，由 trial 实测裁决；`bearing_inv` 保持 wp=1.0 默认。
+7. **worst_group 进诊断**（`diagnostics._group_rmse` + `_slim_report`）：B/C
+   按轴承/发动机分组 RMSE 找出最差组进 prompt——客观评分含「最差阶段」
+   底线项，规划器应优先修补拖底口的组。
+8. **eval.py 宿主父指标修复**：improved 轮的 `decision.parent_metrics` 旧实现
+   写死为初始基线（v1/v2 报告的父指标列与判定基准全部错挂），改为本轮父代的
+   宿主实测（累积缓存命中，首轮才回退基线）。
+9. **客观评分维度参考表**：`eval.py` 新增 per-dataset 平均候选变化/最差轮变化/
+   最差后恢复轮数/父链单调性/总耗时表 + 全程 tokens，使虚拟评测端可按 35 分
+   客观分的口径自检运行流形状。
+
+
+**A.8 全量实测（2026-11-28 第二轮，Qwen3.5-4B，30 轮）**：流形达到目标——
+30/30 完成、0 失败、最差轮 -0.45%（A）/ -0.0%（B）/ -0.3%（C）、父链全部单调、
+最差后恢复 0 轮（回滚即时）。最终 A **0.8916**（4 轮改进）、B **376.71**（3 轮
+改进）、C 48.7103（1 轮改进）。与 v1 相比 A +0.4 分，B/C 仍差（-6.7%/-3.9%）。
+
+遗留两项硬检查未通过，归因与对策：
+- **模型回执可用 49%（23/47）**：按预算分层——无思考 4096 档 17/18（94%），
+  思考类（6144/12288/16384）合计 6/28（21%）。根因：救援梯第 3 级只是
+  `pop("enable_thinking")`，网关默认仍开思考，16384 档 1/7 可用。
+- **资源效率**：6 次「三级救援」各烧 ~25k tokens + 200-400s，且大多仍失败。
+
+## A.9 第三轮：救援梯修复 + 模板再定位（2026-11-28）
+
+1. **救援梯第 3 级显式关思考**（`aide_search.attempt`）：`enable_thinking=False`
+   必须显式传入（pop 掉等于网关默认开思考）；v3b 中 6 次三级救援的
+   16384 档因此 1/7 可用。修复后第 3 级应达到无思考档 ~94% 的解析率。
+2. **B 模板再定位**：离线细扫发现 `shrink_reg + wp=1.0`（huber/ridge/强收缩）
+   单轮 RMSE 459.2，优于 `bearing_inv`（mse 变体）的 498.5；B 列表重排为
+   [bearing_inv, bearing_base, shrink_reg, bearing_gbm, strong_reg]，三盆地并存。
+3. **C 模板再定位**：细扫显示 wp∈{0.5,1.0,1.5}×asym_weight∈{1.5,2.0,2.5} 都在
+   48.35-49.18 噪声带内；取 RMSE 最优组合 wp=1.0 + asym_weight=1.5 作
+   `regime_big` 默认。C 的单轮上限就在 ~48.5，v1 的 46.88 是多轮续训复利的
+   结果，依赖规划器连 ACCEPT。
+4. 提案补齐修复：LLM 恰回 1 条有效提案时，补足项必须先 sanitize
+   （fallback 是 hyperparams 形态，trial 读 params，混形态会让 trial 全挂）。
+
+**A.9 全量实测（2026-11-28 第三轮，V4，Qwen3.5-4B，30 轮）——当前最优版本**：
+
+| 数据集 | v1 参考 | V4 | 变化 | 改进轮 |
+| --- | --- | --- | --- | --- |
+| A | 0.8876 | **0.8963** | +0.9 分 | 2/10 |
+| B | 352.96 | **265.42** | **-24.8%**（进入榜单 <300 区间） | 6/10 |
+| C | 46.88 | 48.35 | +3.1% | 1/10 |
+
+全部 8 项硬性检查通过；流形零深谷（最差轮 0.0/-0.0/-0.0）、父链单调、
+tokens 221k（v3b 290k，-24%）、回执可用率 56%（修复前 49%）。
+
+C 说明：9 个未改进轮全部为诚实 hold（trial 确实找不到优于 48.35 的配方，
+无门控误杀）；r2 曾测得 48.3163 但 e=1.001 < 1.01 被噪声过滤拦下，属设计行为。
+v1 的 46.88 是旧 asym bug（推向高估）+ 多轮续训复利 + 幸运探索路径的产物，
+在修复后的语义下单轮上限约 48.3；若未来要追 C，方向是给 C 增加新的
+特征视图/模型族，而不是调门控。
+

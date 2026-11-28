@@ -16,8 +16,13 @@
    `state_request` / `candidate_request` / `artifact_read_request` → 收到 `round_complete`。
 5. **独立测量候选** — 把候选文件挂到 `/model`，按 `predict_argv` 启动预测进程，
    用公开验证集的真实标签算分（A 用 Macro-F1，B/C 用 RMSE/MAE/NASA）。
-6. **独立判定** — 只用自己测出的数字判 `improved` / `not_improved` / `kept_parent`，
-   并核对协议卫生（`model_call_ids` 是否真实签发给提交方、`history_ids` 是否合法等）。
+6. **独立判定** — 只用自己测出的数字判 `improved` / `not_improved` / `kept_parent`
+   （父指标 = 本轮父代的宿主实测，不是初始基线），并核对协议卫生
+   （`model_call_ids` 是否真实签发给提交方、`history_ids` 是否合法等）。
+7. **客观评分维度参考** — 报告末尾按 main.md 的 35 分客观分口径输出逐轮
+   测量流形状表（平均候选变化 / 最差轮变化 / 最差后恢复轮数 / 父链单调性 /
+   总耗时 / tokens），用于自检「平均提升、最差阶段、恢复速度、稳定性、
+   资源效率」五个维度的表现。
 
 ## 用法
 
@@ -41,6 +46,29 @@ python3 .eval/eval.py --stub --datasets A --rounds 1 --measure-limit 200
 # 清理旧运行目录（容器以 uid 65534 写入，宿主可能删不掉）
 python3 .eval/eval.py --clean --stub --datasets A --rounds 1
 ```
+
+### 离线台架：`lab_offline.py`
+
+不经 LLM、不经 RPC，直接复用生产 trial 管线（同一套 spec/migrate/目标空间/
+CEPPool/诊断代码）在公开验证集上测量任意原语配方。用于**消耗 PyTRiO 额度之前**
+实证原语/超参改动；与引擎 round-1 trial 的唯一差别是提案来自命令行。
+
+```sh
+# 单配方
+python3 .eval/lab_offline.py --dataset B --data .datasets/cpu-b-rul-20261110-v1 \
+  --recipe '{"id":"bearing_inv","profile":"scale_invariant","epochs":4,"lr":0.0008,
+             "l2":0.002,"loss":"mse","shrinkage":0.7,"sample_weight_power":1.0,
+             "experts":["ridge","lgbm"],"alpha":0.7,
+             "tree_params":{"n_estimators":100,"max_depth":3,"min_child_samples":100}}'
+
+# clip cap 网格（--base 配方上扫 target_clip_cap）
+python3 .eval/lab_offline.py --dataset C --data .datasets/cpu-c-guide-20261110-v1 \
+  --base '<同上结构的不含 target_transform 配方>' --clip-caps 100,130,160,200
+```
+
+注意：台架从初始基线父代起跑单轮，分数与「引擎多轮演化后的最终成绩」不可直比；
+它回答的是「同一父代下，配方 A 是否优于配方 B」。HANDOFF A.7 记录了各数据集
+的网格结论（含 piecewise-clip 在全寿命验证集上实测有害的反直觉结论）。
 
 默认值按竞赛文档设定（`.workspace/main.md:11`「每个数据集进行 10 轮优化」）：
 数据集 `A B C`、每集 `10` 轮、模型自动发现。**少跑轮次不会得到合格结论**，

@@ -64,6 +64,9 @@ def _slim_report(report):
                   if k in ("max_channel_shift", "channel_shift_p90", "covariate_shift_score")},
         "min_class_f1": report.get("min_class_f1"),
         "overfit_gap": report.get("overfit_gap"),
+        # 最差组（B=轴承/C=发动机）：客观评分含「最差阶段」底线项，
+        # 规划器应优先修补拖底口的组，而不是只看平均。
+        "worst_group": report.get("worst_group"),
         "root_cause": {k: v for k, v in (report.get("root_cause") or {}).items()
                        if k in ("regime", "evidence", "overestimation_rate")},
         "val": {
@@ -85,16 +88,20 @@ def _slim_report(report):
 _PRIMITIVE_NOTES = {
     # A: 128 features = 16 sensors x 8 channels; the public split is batch-1 -> batch-2.
     "group_dual": "dual view (global L2 + sensor cross-group log-ratio); best for batch drift, keep alpha high (~0.8)",
+    "group_triple": "triple view (+rel_norm) + minority oversampling; use when weak classes (Toluene/Ethanol) drag macro-F1; tune prior_strength 0-0.6",
     "group_log_rel": "sensor cross-group log-ratio only; light probe of the drift",
     "l2_domain": "global L2 normalisation; cheap, suits stable batches",
     "class_rebalance": "oversampling + logistic expert; use when a minority class collapses",
     "sensor_l2": "per-sensor L2; keeps channel structure, useful for minority classes",
     # B: bearing vibration, RUL in minutes.
-    "shrink_reg": "shrink MLP weights + ridge expert; suits noisy degradation signals",
-    "bearing_inv": "scale-invariant bearing features; main recipe for RUL",
+    "shrink_reg": "shrink MLP weights + huber + ridge expert + high-RUL weighting; strongest single-round start",
+    "bearing_inv": "scale-invariant bearing features + high-RUL sample weighting (sample_weight_power ~1.0); main recipe for RUL",
+    "bearing_base": "same as bearing_inv without high-RUL weighting; the basin v1 evolution started from",
+    "bearing_gbm": "LightGBM-dominant residual expert; strongest tabular learner, use when MLP underfits",
     "strong_reg": "stronger regularisation on channel-relative features",
     # C: C-MAPSS, RUL in cycles, overestimation is penalised asymmetrically.
-    "regime_big": "regime clustering + larger trees; main recipe for cycle RUL",
+    "regime_big": "regime clustering + larger trees + high-RUL weighting (wp~1.0); main recipe for cycle RUL",
+    "regime_base": "same as regime_big without weighting/bias; the unweighted basin",
     "regime_sqrt": "sqrt target transform; reduces overestimation",
     "regime_xlarge": "largest tree ensemble; use when underfitting persists",
     "asym_huber": "asymmetric loss; penalises overestimation more",
@@ -104,7 +111,7 @@ _PRIMITIVE_NOTES = {
 # Knobs whose defaults matter for the drift being handled. A planner may tune
 # them, but not so far that the primitive's view is bypassed (alpha=0 drops the
 # expert blend entirely; alpha=1 zeroes the MLP backbone).
-_ALPHA_FLOOR = {"group_dual": 0.5, "sensor_dual": 0.4, "class_rebalance": 0.2}
+_ALPHA_FLOOR = {"group_dual": 0.5, "group_triple": 0.5, "sensor_dual": 0.4, "class_rebalance": 0.2}
 
 
 def _slim_candidate(candidate):
@@ -115,7 +122,8 @@ def _slim_candidate(candidate):
     back to baseline. Keep the profile plus a one-line note.
     """
     keep = ("id", "profile", "epochs", "lr", "l2", "alpha", "loss", "experts",
-            "class_weight", "shrinkage", "target_transform", "oversample")
+            "class_weight", "shrinkage", "target_transform", "target_clip_cap",
+            "oversample", "augment_gain_sigma", "prior_strength", "sample_weight_power")
     slim = {k: candidate[k] for k in keep if k in candidate}
     note = _PRIMITIVE_NOTES.get(candidate.get("id"))
     if note:
@@ -248,6 +256,7 @@ def sanitize(proposals, candidates, round_index, deadline=None):
 def _signature(proposal):
     params = proposal.get("params", proposal)
     keys = ("profile", "epochs", "lr", "l2", "alpha", "shrinkage", "feature_mode", "target_transform",
+            "target_clip_cap", "augment_gain_sigma", "prior_strength", "sample_weight_power",
             "logistic_c", "loss", "asym_weight", "conservative_bias", "effective_beta")
     parts = [str(proposal.get("primitive_id", ""))]
     for key in keys:
@@ -317,29 +326,44 @@ def propose(rnd, report, state, action, history):
     if getattr(rnd, "wall_seconds", None):
         deadline = time.monotonic() + float(rnd.wall_seconds) * 0.6
 
-    def attempt(attempt_index, retry_messages=None, strip_extras=None):
+    def attempt(attempt_index, no_think=False, drop_response_format=False):
         """One planner call; returns a receipt or raises."""
         options = inference_options(rnd, action, attempt=attempt_index)
-        if strip_extras:
-            # Some backends reject response_format / enable_thinking outright;
-            # dropping them widens compatibility without changing the content.
+        if no_think:
+            # 必须显式置 False：只 pop 掉该键会让网关按默认（思考开启）处理，
+            # reasoning 照样吃光预算（v3b 实测 16384 档 1/7 可用就是这个坑）。
+            options["enable_thinking"] = False
+            options["temperature"] = 0.1
+        if drop_response_format:
+            # 少数后端直接拒绝 response_format；去掉以换兼容性。
             options.pop("response_format", None)
-            options.pop("enable_thinking", None)
-        return rnd.model(retry_messages or messages, **options)
+        return rnd.model(messages, **options)
 
     receipt = None
     last_error = None
-    # Two escalating attempts: a reply truncated by the reasoning trace is
-    # retried with a larger budget, not the same one.
-    for attempt_index in range(2):
+    # 逐级降档的重试阶梯：1) 原预算；2) 预算翻倍（思考模型给 reasoning 留空间）；
+    # 3) 显式关闭思考直出（快且省 token——预算被 reasoning 吃光时拿到的是空
+    # content，与其再烧一次长思考不如直接要答案）。任一步拿到 ≥2 条有效提案即返回。
+    for attempt_index in range(3):
         try:
             receipt = attempt(attempt_index,
-                              strip_extras=(attempt_index > 0 and action != "deep_path"))
+                              no_think=(attempt_index >= 2),
+                              drop_response_format=(attempt_index >= 2))
             parsed = _extract_json(receipt.text)
             experiments = parsed.get("experiments") if isinstance(parsed, dict) else None
             cleaned = sanitize(experiments, candidates, int(rnd.round_index), deadline)
             if len(cleaned) >= 2:
                 return _make_novel(cleaned, state, int(rnd.round_index)), receipt, action
+            if len(cleaned) == 1:
+                # LLM 的有效提案只有一条时不要整批丢弃：补足模板提案，
+                # 保住已经花掉 token 换来的那一个想法。补足项须先 sanitize
+                # （fallback 是 hyperparams 形态，trial 需要 params 形态）。
+                extra = sanitize(fallback_proposals(rnd.dataset_key, int(rnd.round_index),
+                                                    candidates, state),
+                                 candidates, int(rnd.round_index))
+                keep = _signature(cleaned[0])
+                merged = cleaned + [item for item in extra if _signature(item) != keep][:2]
+                return _make_novel(merged, state, int(rnd.round_index)), receipt, action
             last_error = "insufficient valid experiments (%d)" % len(cleaned)
         except Exception as exc:
             last_error = str(exc)

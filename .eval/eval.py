@@ -1217,10 +1217,11 @@ class VirtualHost:
         parent_metrics = None
         parent_id = self.parent_receipt.get("artifact_id")
         if selected != parent_id:
-            # Prefer the host's own baseline measurement; fall back to whatever
-            # this round independently measured for a previously submitted
-            # parent candidate.
-            parent_metrics = self.baseline_metrics
+            # 父指标必须是「本轮父代」的宿主实测：父代通常是此前某轮被独立
+            # 测过的候选（self.measured 累积缓存命中），首轮父代=初始基线时
+            # 才回退 baseline_metrics。旧实现直接写 baseline_metrics，导致
+            # improved 轮的报告父指标与判定基准全部错挂到初始基线。
+            parent_metrics = metric_of(parent_id) or self.baseline_metrics
             if parent_metrics is None:
                 run = next((item for item in self.prediction_runs
                             if item["artifact_id"] == parent_id and item.get("ok")), None)
@@ -1727,6 +1728,70 @@ def _catalogue_text(catalogue) -> str:
     return "；".join(parts)
 
 
+def rubric_reference(result: dict) -> list[dict]:
+    """客观评分维度参考（main.md：平均提升 15 / 最差阶段与恢复 10 / 稳定性 5 / 资源效率 5）。
+
+    逐轮测量流是评分载体：这里把流形状压缩成四个可对照的量——
+    - 平均提升：每轮「候选实测 vs 当轮父代」的相对变化均值（含 hold≈0 与负轮）；
+    - 最差轮：流中最深的单轮负变化（hold 机制应把它顶到 ≈0）；
+    - 恢复：最差轮之后到下一次 improved 的轮数（回滚机制下父链即时恢复，记 0）；
+    - 稳定性：父链主指标单调不回退（抗遗忘）+ 整轮失败数。
+    """
+    rows = []
+    for dataset, rounds in (result.get("rounds_detail") or {}).items():
+        primary = PRIMARY_METRIC[dataset]
+        direction = METRIC_DIRECTION[dataset]
+        deltas, parent_values, statuses, seconds = [], [], [], 0.0
+        for item in rounds:
+            statuses.append(item.get("status"))
+            seconds += item.get("elapsed_seconds") or 0.0
+            parent = ((item.get("decision") or {}).get("parent_metrics") or {}).get(primary)
+            predictions = item.get("predictions") or []
+            candidate = ((predictions or [{}])[0].get("metrics") or {}).get(primary) if predictions else None
+            parent_values.append(parent)
+            if isinstance(candidate, (int, float)) and isinstance(parent, (int, float)) and parent:
+                delta = (candidate - parent) / abs(parent) * 100.0
+                deltas.append((item["round"], -delta if direction == "lower" else delta))
+        best = None
+        chain_ok = True
+        for value in parent_values:
+            if value is None:
+                continue
+            if best is not None:
+                improved = value >= best - 1e-9 if direction == "higher" else value <= best + 1e-9
+                chain_ok = chain_ok and improved
+            best = value if best is None else (max(best, value) if direction == "higher" else min(best, value))
+        values = [d for _, d in deltas]
+        worst_round = min(deltas, key=lambda kv: kv[1])[0] if deltas else None
+        recovery = None
+        if worst_round is not None:
+            for item in rounds:
+                if item["round"] <= worst_round:
+                    continue
+                if (item.get("decision") or {}).get("verdict") == "improved":
+                    recovery = item["round"] - worst_round
+                    break
+                if item.get("status") == "completed":
+                    recovery = 0  # 回滚：下一轮起点已是最优父代
+                    break
+        rows.append({
+            "dataset": dataset,
+            "completed": sum(1 for s in statuses if s == "completed"),
+            "failed": sum(1 for s in statuses if s != "completed"),
+            "mean_candidate_delta_pct": round(sum(values) / len(values), 2) if values else None,
+            "worst_round_delta_pct": round(min(values), 2) if values else None,
+            "recovery_rounds_after_worst": recovery,
+            "parent_chain_monotone": chain_ok,
+            "wall_seconds_total": round(seconds, 1),
+        })
+    llm = result.get("llm") or {}
+    rows.append({"dataset": "（全程）",
+                 "completion_tokens": sum((r.get("completion_tokens") or 0) for r in (llm.get("replies") or [])),
+                 "model_calls": len(llm.get("replies") or []),
+                 "unusable_content": llm.get("unusable_content")})
+    return rows
+
+
 def render_report(result: dict) -> str:
     lines = ["# 独立评测报告", ""]
     lines += [f"- 运行 ID：`{result['run_id']}`",
@@ -1821,6 +1886,26 @@ def render_report(result: dict) -> str:
         ok = sum(1 for item in rounds if item["status"] == "completed")
         improved = sum(1 for verdict in verdicts if verdict == "improved")
         lines.append(f"- 数据集 {dataset}：{ok}/{len(rounds)} 轮完成，{improved} 轮独立测量为改进。")
+
+    rubric = rubric_reference(result)
+    result["rubric_reference"] = rubric
+    lines += ["", "## 客观评分维度参考", "",
+              "对应 main.md 的 35 分客观分：平均性能提升 15、最差阶段与恢复速度 10、",
+              "稳定性（含抗遗忘）5、资源效率 5。逐轮测量流的形状就是评分载体——",
+              "hold 机制把「明知更差的探索」替换为父配置副本，避免流里出现深谷。", "",
+              "| 数据集 | 完成/失败 | 平均候选变化% | 最差轮变化% | 最差后恢复轮数 | 父链单调 | 总耗时 s |",
+              "| --- | --- | --- | --- | --- | --- | --- |"]
+    for row in rubric[:-1]:
+        lines.append("| %s | %d/%d | %s | %s | %s | %s | %s |" % (
+            row["dataset"], row["completed"], row["failed"],
+            row["mean_candidate_delta_pct"], row["worst_round_delta_pct"],
+            "—" if row["recovery_rounds_after_worst"] is None else row["recovery_rounds_after_worst"],
+            "✓" if row["parent_chain_monotone"] else "✗",
+            row["wall_seconds_total"]))
+    tail = rubric[-1]
+    lines.append("| 全程资源 | 模型调用 %d 次 | | | | 不可用回执 %s | tokens %s |" % (
+        tail.get("model_calls", 0), tail.get("unusable_content", 0),
+        tail.get("completion_tokens", 0)))
 
     checks = contest_checks(result)
     lines += ["", "## 竞赛硬性指标", "",

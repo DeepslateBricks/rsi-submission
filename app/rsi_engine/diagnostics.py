@@ -76,7 +76,7 @@ def _block_macro_f1(y_true, labels, classes):
 
 
 def block_losses(y_true, prediction, groups, task, classes):
-    """Block-level loss on the PRIMARY metric: 1-macro-F1 (A) or MSE (B/C)."""
+    """Block-level loss on the PRIMARY metric: MSE (regression) or 1-block-macro-F1 (classification)."""
     losses = {}
     buckets = defaultdict(list)
     for index, group in enumerate(groups):
@@ -96,6 +96,28 @@ def block_losses(y_true, prediction, groups, task, classes):
     return losses
 
 
+def class_losses(y_true, prediction, classes):
+    """Class-level loss for classification: 1 - per-class F1.
+
+    块级宏 F1 与整体宏 F1 只是近似对应（块内类别构成不同会重加权各类），
+    stub 实测曾把整体宏 F1 +10.7 分的候选拦在 e=0.945。改用类级分解后：
+    均匀权重 w_c = 1/K 时 Σ w_c·(1−F1_c) = 1 − macro_F1 严格成立，
+    e = exp(相对损失差) > 1 ⟺ macro-F1 改善，e-process 与主指标完全一致。
+    """
+    y_true = np.asarray(y_true).astype(int)
+    prediction = np.asarray(prediction)
+    labels = prediction.argmax(axis=1) if prediction.ndim == 2 else prediction.astype(int)
+    losses = {}
+    for index, name in enumerate(classes):
+        tp = int(((labels == index) & (y_true == index)).sum())
+        fp = int(((labels == index) & (y_true != index)).sum())
+        fn = int(((labels != index) & (y_true == index)).sum())
+        denominator = 2 * tp + fp + fn
+        f1 = (2 * tp / denominator) if denominator else 0.0
+        losses[str(name)] = 1.0 - float(f1)
+    return losses
+
+
 def block_weights(groups):
     """Per-block sample share w_b = n_b / N for the weighted block e-process."""
     buckets = defaultdict(int)
@@ -111,6 +133,10 @@ def _prediction(model, pool, spec, dataset):
     final = pool.predict(model, x, base)
     if spec.get("target_transform") == "sqrt":
         final = np.square(np.maximum(np.asarray(final, dtype=np.float64), 0.0))
+    elif spec.get("target_transform") == "clip":
+        cap = float(spec.get("target_clip_cap", 0.0) or 0.0)
+        if cap > 0:
+            final = np.minimum(np.asarray(final, dtype=np.float64), cap)
     return final
 
 
@@ -165,6 +191,19 @@ def _channel_shift(train, validation, spec):
             "channel_shift_p90": round(float(np.quantile(shifts, 0.9)), 4)}
 
 
+def _group_rmse(y_true, prediction, groups):
+    """Per-group RMSE（B=轴承，C=发动机），用于定位「最差阶段」短板。"""
+    buckets = defaultdict(list)
+    for index, group in enumerate(groups):
+        buckets[str(group)].append(index)
+    out = {}
+    for group, indices in buckets.items():
+        idx = np.asarray(indices, dtype=int)
+        error = np.clip(prediction[idx], 0, None) - y_true[idx].astype(float)
+        out[group] = float(np.sqrt(np.mean(error ** 2)))
+    return out
+
+
 def compute_report(train, validation, backbone, pool, spec, round_index, state, parent_sha256=""):
     val_pred = _prediction(backbone, pool, spec, validation)
     train_pred = _prediction(backbone, pool, spec, train)
@@ -183,6 +222,15 @@ def compute_report(train, validation, backbone, pool, spec, round_index, state, 
         "overfit_gap": round(float(train_metrics.get("rmse", 0) - metrics.get("rmse", 0)), 4)
         if validation.task == "regression" else round(float(metrics.get("macro_f1", 0) - train_metrics.get("macro_f1", 0)), 4),
     }
+    if validation.task == "regression":
+        # 客观评分含「最差阶段」底线项：把最差组（轴承/发动机）暴露给规划器，
+        # 让 LLM 优先修补拖底口的组而不是只优化平均。
+        group_rmse = _group_rmse(validation.y, val_pred, validation.groups)
+        if group_rmse:
+            worst_name, worst_value = max(group_rmse.items(), key=lambda kv: kv[1])
+            report["worst_group"] = {"group": worst_name, "rmse": round(worst_value, 4),
+                                     "mean_rmse": round(float(np.mean(list(group_rmse.values()))), 4),
+                                     "n_groups": len(group_rmse)}
     if validation.dataset_key == "C" and spec.get("centers"):
         centers = np.asarray(spec["centers"])
         def share(dataset):
