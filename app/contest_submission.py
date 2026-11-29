@@ -22,6 +22,100 @@ from rsi_engine.state_store import StateStore
 TASKS = ["classification", "regression"]
 PREDICT_ARGV = ["python3", "/app/harness.py", "predict"]
 
+# ── 跨阶段回放缓冲（抗遗忘）────────────────────────────────────────
+# 正式评测是漂移流：每阶段的 /data 投影会变，持续训练在新数据上会遗忘
+# 旧阶段（客观评分「稳定性与抗遗忘」按旧阶段样本测保持率，95% 满分）。
+# 引擎把每轮训练行并入常驻回放库（按 id 去重、水库采样均匀覆盖整条流），
+# 之后每轮以 当前数据+回放 的并集训练——当前数据仍占大头，适应不被拖慢。
+REPLAY_ABS_CAP = 15000        # 回放库绝对上限（控 state 体积与训练 CPU）
+REPLAY_MIX_FRACTION = 0.30    # 每轮回放用量 ≤ 当前行数的 30%（保适应速度）
+
+
+def _row_key(row):
+    rid = row.get("id")
+    return None if rid is None else str(rid)
+
+
+def update_replay_reservoir(state, rows):
+    """把本轮训练行并入回放库：仅收录新见 id（跨轮去重），水库采样 R 算法
+    保证对整条数据流的均匀覆盖。静态数据下首轮即收满、后续零改动。"""
+    reservoir = state.setdefault("replay_rows", [])
+    seen = set(state.get("replay_seen_ids", []))
+    count = int(state.get("replay_stream_count", 0))
+    rng = np.random.default_rng(9173 + int(state.get("round", 0)) * 104729)
+    new_items = []
+    for row in rows:
+        key = _row_key(row)
+        if key is None or key in seen:
+            continue
+        seen.add(key)
+        new_items.append(row)
+    for row in new_items:
+        count += 1
+        if len(reservoir) < REPLAY_ABS_CAP:
+            reservoir.append(row)
+        else:
+            j = int(rng.integers(0, count))
+            if j < REPLAY_ABS_CAP:
+                reservoir[j] = row
+    state["replay_seen_ids"] = sorted(seen)
+    state["replay_stream_count"] = count
+    return len(new_items)
+
+
+def mix_replay_rows(state, train_rows):
+    """当前训练行 + 回放采样（排除与当前重复的 id，用量 ≤ 30% 当前行数）。"""
+    replay = state.get("replay_rows") or []
+    if not replay:
+        return train_rows
+    cap = int(len(train_rows) * REPLAY_MIX_FRACTION)
+    if cap <= 0:
+        return train_rows
+    current_ids = {_row_key(r) for r in train_rows if _row_key(r) is not None}
+    rng = np.random.default_rng(31337 + int(state.get("round", 0)) * 7919)
+    picked = []
+    for i in rng.permutation(len(replay)):
+        row = replay[i]
+        key = _row_key(row)
+        if key is not None and key in current_ids:
+            continue
+        picked.append(row)
+        if len(picked) >= cap:
+            break
+    if not picked:
+        return train_rows
+    return train_rows + picked
+
+
+def data_fingerprint(train_ds):
+    """投影指纹：分组集合 + 特征一阶矩，用于跨轮漂移检测。"""
+    x = np.asarray(train_ds.x, dtype=np.float64)
+    return {
+        "groups": sorted({str(g) for g in train_ds.groups}),
+        "mean": [round(float(v), 6) for v in x.mean(axis=0)],
+        "std": [round(float(v), 6) for v in x.std(axis=0)],
+    }
+
+
+def detect_data_drift(state, fp):
+    """与上一轮投影指纹对比：分组集合重合度骤降或特征均值显著漂移即判定
+    漂移。静态数据下指纹逐轮一致，绝不误触发。"""
+    prev = state.get("data_fingerprint")
+    state["data_fingerprint"] = fp
+    if not prev:
+        return False
+    g_prev = set(prev.get("groups") or [])
+    g_now = set(fp["groups"])
+    union = g_prev | g_now
+    jacc = (len(g_prev & g_now) / len(union)) if union else 1.0
+    prev_std = np.asarray(prev.get("std") or [], dtype=np.float64)
+    prev_mean = np.asarray(prev.get("mean") or [], dtype=np.float64)
+    shift = 0.0
+    if len(prev_std) == len(fp["mean"]) and len(prev_std):
+        denom = np.where(prev_std < 1e-9, 1.0, prev_std)
+        shift = float(np.max(np.abs(np.asarray(fp["mean"]) - prev_mean) / denom))
+    return bool(jacc < 0.7 or shift > 2.0)
+
 # Local-development mounts only. The platform never sets these variables.
 if os.environ.get("RSI_MODEL_ROOT"):
     import contest_harness.predict as _predict_module
@@ -143,6 +237,9 @@ def _oof_anchor(dataset, spec, base_model, recipe, task, classes, dataset_key, n
         "epochs": max(1, min(4, int(recipe.get("epochs", 3)))),
         "lr": float(recipe.get("lr", 0.001)), "l2": float(recipe.get("l2", 1e-4)),
         "loss": recipe.get("loss", "mse"), "asym_weight": float(recipe.get("asym_weight", 2.0)),
+        # 加权与收缩必须透传：候选/父锚点的差异常常就在这两项上
+        # （此前锚点忽略 wp，导致 wp0/wp1 候选的锚点完全相同，失去区分度）。
+        "sample_weight_power": float(recipe.get("sample_weight_power", 0.0) or 0.0),
     }
     tree_params = dict(recipe.get("tree_params") or {})
     if tree_params.get("n_estimators"):
@@ -245,6 +342,32 @@ def train(rnd: Round):
                               expected_paths=train_ds.paths)
     validate_no_leak(validation_ds)
 
+    # ── 漂移检测与回放（漂移流适配）────────────────────────────────
+    drift = detect_data_drift(state, data_fingerprint(train_ds))
+    update_replay_reservoir(state, train_rows)
+    if drift and int(rnd.round_index) > 1:
+        # 投影切换：预漂移分布下的探索记忆（已试签名/冷却/连击）失效，重置；
+        # 本轮放宽 trial 预算，尽快在 drifted 数据上找回合格候选。
+        state["tried_signatures"] = []
+        state["cooldown_primitives"] = []
+        state["rollback_streak"] = 0
+        log.warning("round %d: data drift detected; exploration memory reset",
+                    int(rnd.round_index))
+    combined_rows = mix_replay_rows(state, train_rows)
+    if len(combined_rows) > len(train_rows):
+        try:
+            combined_ds = load_rows(combined_rows, task, rnd.dataset_key, classes=classes,
+                                    expected_paths=train_ds.paths)
+            validate_no_leak(combined_ds)
+            log.info("round %d: training on %d current + %d replay rows",
+                     int(rnd.round_index), len(train_rows), len(combined_rows) - len(train_rows))
+        except Exception as exc:
+            log.warning("replay mix unusable this round (%s); falling back to current rows", exc)
+            combined_ds = train_ds
+    else:
+        combined_ds = train_ds
+    train_ds = combined_ds
+
     spec = _load_parent_spec(rnd, train_ds)
     pool = _load_parent_pool(rnd, parent_backbone, spec, state)
     parent_sha = (rnd.parent.checkpoint_sha256 or "").replace("sha256:", "")
@@ -269,7 +392,8 @@ def train(rnd: Round):
     proposals, receipt, action = aide_search.propose(rnd, report, state, action, history)
     log.info("router=%s proposals=%d", action, len(proposals))
 
-    deadline = started + (float(rnd.wall_seconds) * 0.72 if getattr(rnd, "wall_seconds", None) else 480)
+    deadline = started + (float(rnd.wall_seconds) * (0.80 if drift else 0.72)
+                          if getattr(rnd, "wall_seconds", None) else 480)
     trials = []
     trials_root = work / ("trials_r%d" % int(rnd.round_index))
     trials_root.mkdir(exist_ok=True)
@@ -457,8 +581,11 @@ def train(rnd: Round):
                          "tree_params": {}, "target_transform": parent_transform,
                          "target_clip_cap": float(spec.get("target_clip_cap", 0.0) or 0.0)}
         # 父配方 OOF 缓存：父未变化（回滚轮）直接复用，免去每轮 3 折从零重训。
+        # 缓存键带上数据指纹（分组集合）：漂移换投影后旧锚点作废。
         cache = state.get("parent_anchor_oof_cache") or {}
-        cache_key = parent_sha or str(rnd.parent.artifact_id)
+        data_hash = str(len(train_ds)) + ":" + ",".join(
+            sorted({str(g) for g in train_ds.groups}))[:200]
+        cache_key = (parent_sha or str(rnd.parent.artifact_id)) + ":" + data_hash
         parent_anchor_metrics = None
         if cache.get("key") == cache_key and cache.get("metrics"):
             parent_anchor_metrics = cache["metrics"]

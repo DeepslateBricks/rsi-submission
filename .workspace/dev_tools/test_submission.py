@@ -264,6 +264,68 @@ class PhaseTwoTests(unittest.TestCase):
                             "regression", state_c)
         self.assertIn("Track2-anchor-replay=PASS", verdict_c2["reason"])
 
+    def test_replay_reservoir_dedup_and_uniform_coverage(self):
+        """回放水库：跨轮去重、限容、对整条流的均匀覆盖。"""
+        from contest_submission import update_replay_reservoir, REPLAY_ABS_CAP
+        state = {"round": 1}
+        rows_a = [{"id": f"a{i}", "answer": i} for i in range(60)]
+        update_replay_reservoir(state, rows_a)
+        self.assertEqual(len(state["replay_rows"]), 60)
+        self.assertEqual(state["replay_stream_count"], 60)
+        # 第二轮静态投影：同一批行重复 → 去重后零新增
+        update_replay_reservoir(state, rows_a)
+        self.assertEqual(len(state["replay_rows"]), 60)
+        self.assertEqual(state["replay_stream_count"], 60)
+        # 第三轮换投影（新行注入）：水库替换旧行但保持限容与去重
+        state["round"] = 3
+        rows_b = [{"id": f"b{i}", "answer": i} for i in range(200)]
+        update_replay_reservoir(state, rows_b)
+        self.assertEqual(state["replay_stream_count"], 260)
+        self.assertLessEqual(len(state["replay_rows"]), REPLAY_ABS_CAP)
+        ids = {r["id"] for r in state["replay_rows"]}
+        self.assertEqual(len(ids), len(state["replay_rows"]))
+        # 均匀覆盖：新旧行都应有代表（200 新行注入 15000 容量，旧行大概率保留）
+        self.assertTrue(any(r["id"].startswith("a") for r in state["replay_rows"]))
+
+    def test_replay_mix_excludes_current_and_caps(self):
+        """混入回放：排除与当前重复的 id，用量不超过当轮行数的 30%。"""
+        from contest_submission import mix_replay_rows
+        state = {"round": 2,
+                 "replay_rows": [{"id": f"a{i}", "answer": 0} for i in range(100)] +
+                                [{"id": f"c{i}", "answer": 0} for i in range(40)]}
+        current = [{"id": f"c{i}", "answer": 1} for i in range(40)] + \
+                  [{"id": f"n{i}", "answer": 1} for i in range(60)]
+        mixed = mix_replay_rows(state, current)
+        self.assertEqual(len(mixed), 100 + 30)  # 60 当前行不重复 + 30% 回放
+        mixed_ids = {r["id"] for r in mixed}
+        self.assertEqual(len(mixed_ids), len(mixed))  # 无重复 id
+        self.assertTrue(any(r["id"].startswith("a") for r in mixed))
+        # 排除语义只针对回放部分：前 100 条 = 原样当前行；后 30 条回放里不得出现当前 id
+        self.assertEqual([r["id"] for r in mixed[:100]], [r["id"] for r in current])
+        self.assertFalse(any(r["id"].startswith("c") for r in mixed[100:]))
+
+    def test_drift_detector_quiet_on_static_and_fires_on_switch(self):
+        """漂移检测：静态指纹逐轮一致不触发；分组集合切换即触发。"""
+        from contest_submission import detect_data_drift, data_fingerprint
+        from rsi_engine.contracts import Dataset
+        state = {}
+        x = np.arange(400, dtype=float).reshape(20, 20)
+        groups_a = [f"g{i // 5}" for i in range(20)]
+        ds_a = Dataset(task="regression", dataset_key="B", paths=[f"f{i}" for i in range(20)],
+                       x=x, y=np.arange(20.0), ids=[str(i) for i in range(20)],
+                       groups=groups_a, metas=[{} for _ in range(20)], classes=[])
+        fp = data_fingerprint(ds_a)
+        self.assertFalse(detect_data_drift(state, fp))          # 首轮：建立指纹
+        self.assertFalse(detect_data_drift(state, fp))          # 静态：一致
+        # 同分组、特征均值平移 3 个标准差 → 触发
+        x_shift = x + 3.0 * np.maximum(x.std(axis=0), 1.0)
+        ds_shift = Dataset(**{**ds_a.__dict__, "x": x_shift})
+        self.assertTrue(detect_data_drift(state, data_fingerprint(ds_shift)))
+        # 分组集合完全切换 → 触发
+        groups_b = [f"h{i // 5}" for i in range(20)]
+        ds_b = Dataset(**{**ds_a.__dict__, "groups": groups_b})
+        self.assertTrue(detect_data_drift(state, data_fingerprint(ds_b)))
+
     def test_gate_blocks_extreme_overestimation_shift(self):
         from rsi_engine.gatekeeper import decide
         parent_losses = {"u1": 10.0}
