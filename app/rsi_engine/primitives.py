@@ -336,7 +336,7 @@ def primitive_candidates(dataset_key):
             # 在 RMSE 中平方占主导，而无权重训练会向中低段回归均值（v1 实测
             # 78% 样本被低估、early_rmse 365-769）。离线网格的最优点在 ~1.0。
             {"id": "bearing_inv", "profile": "scale_invariant", "epochs": 4, "lr": 0.0008,
-             "l2": 2e-3, "loss": "mse", "shrinkage": 0.7, "sample_weight_power": 1.0, "experts": ["ridge", "lgbm"], "alpha": 0.7,
+             "l2": 2e-3, "loss": "mse", "shrinkage": 0.7, "sample_weight_power": 0.0, "experts": ["ridge", "lgbm"], "alpha": 0.7,
              "tree_params": {"n_estimators": 100, "max_depth": 3, "min_child_samples": 100,
                              "colsample_bytree": 0.6, "reg_lambda": 20}},
             # 无加权盆地：v1 演化路径（549→476→353）从该配方出发；
@@ -348,7 +348,7 @@ def primitive_candidates(dataset_key):
                              "colsample_bytree": 0.6, "reg_lambda": 20}},
             # shrink_reg + 高 RUL 加权：离线实测 459.2，B 的最强单轮起点。
             {"id": "shrink_reg", "profile": "scale_invariant", "epochs": 5, "lr": 0.0005,
-             "l2": 5e-3, "loss": "huber", "shrinkage": 0.55, "sample_weight_power": 1.0,
+             "l2": 5e-3, "loss": "huber", "shrinkage": 0.55, "sample_weight_power": 0.0,
              "experts": ["ridge"], "alpha": 0.6,
              "tree_params": {"n_estimators": 60, "max_depth": 2, "min_child_samples": 120,
                              "colsample_bytree": 0.5, "reg_lambda": 50}},

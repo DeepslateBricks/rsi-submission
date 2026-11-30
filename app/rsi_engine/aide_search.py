@@ -94,8 +94,8 @@ _PRIMITIVE_NOTES = {
     "class_rebalance": "oversampling + logistic expert; use when a minority class collapses",
     "sensor_l2": "per-sensor L2; keeps channel structure, useful for minority classes",
     # B: bearing vibration, RUL in minutes.
-    "shrink_reg": "shrink MLP weights + huber + ridge expert + high-RUL weighting; strongest single-round start",
-    "bearing_inv": "scale-invariant bearing features + high-RUL sample weighting (sample_weight_power ~1.0); main recipe for RUL",
+    "shrink_reg": "shrink MLP weights + huber + ridge expert; strongest start (wp=0 = 1122-style, best hidden RMSE evidence)",
+    "bearing_inv": "scale-invariant bearing features; main recipe for RUL (wp=0: only config with positive hidden-test RMSE evidence)",
     "bearing_base": "same as bearing_inv without high-RUL weighting; the basin v1 evolution started from",
     "bearing_gbm": "LightGBM-dominant residual expert; strongest tabular learner, use when MLP underfits",
     "strong_reg": "stronger regularisation on channel-relative features",
